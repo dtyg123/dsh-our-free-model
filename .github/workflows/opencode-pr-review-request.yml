@@ -1,0 +1,13 @@
+name: OpenCode PR review request
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'PR review requested; no PR code or secrets are used here.'

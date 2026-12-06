@@ -1,5 +1,28 @@
 const marker = '<!-- opencode-pr-review -->';
 
+export async function resolveReviewPullRequest(github, context) {
+  const run = context.payload.workflow_run;
+  if (run?.event !== 'pull_request' || run.conclusion !== 'success' || !run.head_repository?.id) return null;
+  const { data: workflow } = await github.rest.actions.getWorkflow({
+    ...context.repo, workflow_id: run.workflow_id,
+  });
+  if (workflow.path !== '.github/workflows/opencode-pr-review-request.yml') return null;
+  const references = run.pull_requests?.length ? run.pull_requests
+    : await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+      ...context.repo, commit_sha: run.head_sha, per_page: 100,
+    });
+  const repository = `${context.repo.owner}/${context.repo.repo}`.toLowerCase();
+  const matches = [];
+  for (const reference of references) {
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: reference.number });
+    if (pr.state === 'open' && pr.head.sha === run.head_sha && pr.head.ref === run.head_branch
+      && pr.head.repo?.id === run.head_repository?.id
+      && pr.base.repo?.full_name?.toLowerCase() === repository) matches.push(pr);
+  }
+  if (matches.length > 1) throw new Error('Workflow run is associated with multiple current PRs');
+  return matches[0] ?? null;
+}
+
 export function extractReview(raw) {
   const messages = new Map();
   for (const line of raw.split(/\r?\n/).filter((line) => line.trim())) {
