@@ -34,6 +34,7 @@ const { mode, only } = options
 const releaseSuites = new Set(['manifest', 'legacy-payload', 'release', 'catalog', 'legacy-upgrade', 'engine-payload', 'desktop'])
 
 const suites = [
+  ['opencode-pr-review', '../.github/scripts/opencode-pr-review.test.mjs', []],
   ['manifest', 'build-manifest.mjs', ['--check']],
   // The shipped bundles (token-saver, o2a, core) and the engine parts must
   // match their sources; a stale src/o2a.js would make every suite below test
@@ -43,6 +44,8 @@ const suites = [
   ['legacy-upgrade', 'legacy-upgrade-test.mjs', mode === 'contributor' ? [] : ['--production']],
   ['engine-payload', 'engine-payload-test.mjs', []],
   ['release-preparation', 'release-preparation-test.mjs', []],
+  ['release-automation', 'release-automation-test.mjs', []],
+  ['beta-release', 'beta-release-test.mjs', []],
   ['release-package', 'release-package-test.mjs', []],
   // The npm channel is a rename of this tree; a missed registration literal
   // ships a package whose two halves mount under different names (#725/#835).

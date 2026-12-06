@@ -57,7 +57,7 @@ if (production) {
 const verifyKey = production ? PINNED_MANIFEST_PUBLIC_KEY : testKey
 const old = [
   { version: '1.3.1', revision: 'f14d261557ae98e5d28eaa33f4471302cc7f35ad' },
-  { version: '2.5.9', revision: '313eaa45c3abc769cd4169326b9b4e7161d141a9' },
+  { version: '2.5.9', revision: '25ab765d6bb860779dbd8c53062953524f3cac09' },
 ]
 let requestCount = 0
 let tamperedPath = ''
