@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractReview, publishReview } from './opencode-pr-review.mjs';
+import { extractReview, publishReview, resolveReviewPullRequest } from './opencode-pr-review.mjs';
 import { createReadStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,89 @@ const context = {
   runId: 42,
   payload: { pull_request: { number: 7, head: { sha: 'abcdef123456' } } },
 };
+
+function reviewRequest() {
+  const pr = {
+    number: 7, state: 'open',
+    base: { sha: 'a'.repeat(40), repo: { full_name: 'owner/repo' } },
+    head: { sha: 'b'.repeat(40), ref: 'patch', repo: { id: 99 } },
+  };
+  const run = {
+    event: 'pull_request', conclusion: 'success', workflow_id: 9,
+    head_sha: pr.head.sha, head_branch: pr.head.ref, head_repository: { id: 99 },
+    pull_requests: [{ number: 7 }],
+  };
+  const workflow = { path: '.github/workflows/opencode-pr-review-request.yml' };
+  const calls = [];
+  const github = {
+    rest: {
+      actions: { getWorkflow: async (input) => { calls.push(input); return { data: workflow }; } },
+      pulls: { get: async (input) => { calls.push(input); return { data: { ...pr, number: input.pull_number } }; } },
+      repos: { listPullRequestsAssociatedWithCommit() {} },
+    },
+    paginate: async (method, input) => {
+      assert.equal(method, github.rest.repos.listPullRequestsAssociatedWithCommit);
+      assert.equal(input.commit_sha, run.head_sha);
+      assert.equal(input.per_page, 100);
+      calls.push(input);
+      return [{ number: 7 }];
+    },
+  };
+  return { pr, run, workflow, calls, github, context: { ...context, payload: { workflow_run: run } } };
+}
+
+test('resolves the current PR from a successful request workflow without reading artifacts', async () => {
+  const request = reviewRequest();
+  assert.deepEqual(await resolveReviewPullRequest(request.github, request.context), request.pr);
+  assert.equal(request.calls[0].workflow_id, 9);
+  assert.equal(request.calls[1].pull_number, 7);
+  assert.equal(request.calls.length, 2);
+});
+
+test('resolves fork PRs when the workflow_run payload has no pull requests', async () => {
+  const request = reviewRequest();
+  request.run.pull_requests = [];
+  assert.deepEqual(await resolveReviewPullRequest(request.github, request.context), request.pr);
+  assert.equal(request.calls.length, 3);
+});
+
+test('ignores non-PR, unsuccessful, and deleted-repository requests before any API calls', async () => {
+  for (const change of [{ event: 'push' }, { conclusion: 'failure' }, { head_repository: null }]) {
+    const request = reviewRequest();
+    Object.assign(request.run, change);
+    assert.equal(await resolveReviewPullRequest(request.github, request.context), null);
+    assert.equal(request.calls.length, 0);
+  }
+});
+
+test('ignores a workflow with the same name at an unexpected path', async () => {
+  const request = reviewRequest();
+  request.workflow.path = '.github/workflows/unrelated.yml';
+  assert.equal(await resolveReviewPullRequest(request.github, request.context), null);
+  assert.equal(request.calls.length, 1);
+});
+
+test('rejects closed, stale, different-branch, and unrelated-repository PR metadata', async () => {
+  const changes = [
+    pr => { pr.state = 'closed'; },
+    pr => { pr.head.sha = 'c'.repeat(40); },
+    pr => { pr.head.ref = 'other'; },
+    pr => { pr.head.repo.id = 100; },
+    pr => { pr.head.repo = null; },
+    pr => { pr.base.repo.full_name = 'other/repo'; },
+  ];
+  for (const change of changes) {
+    const request = reviewRequest();
+    change(request.pr);
+    assert.equal(await resolveReviewPullRequest(request.github, request.context), null);
+  }
+});
+
+test('fails closed if a request cannot be associated with one current PR', async () => {
+  const request = reviewRequest();
+  request.run.pull_requests = [{ number: 7 }, { number: 8 }];
+  await assert.rejects(resolveReviewPullRequest(request.github, request.context), /multiple current PRs/);
+});
 
 function fakeGithub(comments = [], current = { state: 'open', head: { sha: 'abcdef123456' } }) {
   const writes = [];
