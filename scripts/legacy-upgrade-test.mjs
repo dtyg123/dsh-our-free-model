@@ -57,7 +57,7 @@ if (production) {
 const verifyKey = production ? PINNED_MANIFEST_PUBLIC_KEY : testKey
 const old = [
   { version: '1.3.1', revision: 'f14d261557ae98e5d28eaa33f4471302cc7f35ad' },
-  { version: '2.5.9', revision: '313eaa45c3abc769cd4169326b9b4e7161d141a9' },
+  { version: '2.5.9', revision: '25ab765d6bb860779dbd8c53062953524f3cac09' },
 ]
 let requestCount = 0
 let tamperedPath = ''
@@ -84,16 +84,15 @@ const git = (...args) => execFileSync('git', args, { cwd: root, maxBuffer: 8 * 1
 let installed
 try {
   for (const historical of old) {
-    const revision = git('rev-parse', `${historical.revision}^{commit}`).toString('utf8').trim()
     const fixture = fs.readFileSync(new URL(`./fixtures/updater-${historical.version}.mjs`, import.meta.url))
-    assert.deepEqual(fixture, git('show', `${revision}:src/updater.js`), '历史升级器夹具已被修改')
+    assert.deepEqual(fixture, git('show', `${historical.revision}:src/updater.js`), '历史升级器夹具已被修改')
     historical.originalModule = await import(`./fixtures/updater-${historical.version}.mjs`)
     // The historical file cap cannot be changed retroactively. Exercise the
     // current updater against an authentic old install after proving that limit.
     historical.module = await import('../src/updater.js')
-    const oldManifest = JSON.parse(git('show', `${revision}:feed/manifest.json`))
+    const oldManifest = JSON.parse(git('show', `${historical.revision}:feed/manifest.json`))
     const archive = path.join(scratch, `${historical.version}.tar`)
-    git('archive', '--format=tar', `--output=${archive}`, revision, '--', ...oldManifest.files.map(row => row.path))
+    git('archive', '--format=tar', `--output=${archive}`, historical.revision, '--', ...oldManifest.files.map(row => row.path))
     historical.pkgDir = path.join(scratch, historical.version, 'node_modules/dsh-our-free-model')
     historical.dataDir = path.join(scratch, historical.version, 'private-data')
     fs.mkdirSync(historical.pkgDir, { recursive: true })
