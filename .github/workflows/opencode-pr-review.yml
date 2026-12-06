@@ -1,21 +1,26 @@
 name: OpenCode PR review
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [OpenCode PR review request]
+    types: [completed]
 
 permissions:
   contents: read
+  actions: read
   pull-requests: write
 
 concurrency:
-  group: opencode-pr-review-${{ github.event.pull_request.number }}
+  group: opencode-pr-review-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
   review:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      REVIEW_EVENT_PATH: .opencode-review/event.json
     steps:
       - name: Check out trusted default-branch code
         id: checkout
@@ -24,20 +29,39 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Resolve the current PR from trusted GitHub metadata
+        id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { pathToFileURL } = require('node:url');
+            const { resolveReviewPullRequest } = await import(pathToFileURL(path.resolve('.github/scripts/opencode-pr-review.mjs')).href);
+            const pr = await resolveReviewPullRequest(github, context);
+            if (!pr) { core.info('Skipped: no current open PR matches this request'); return; }
+            fs.mkdirSync('.opencode-review', { recursive: true });
+            fs.writeFileSync(process.env.REVIEW_EVENT_PATH, JSON.stringify({ pull_request: pr }));
+            core.setOutput('number', pr.number);
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.source.outputs.number != ''
         with:
           node-version: "22"
           package-manager-cache: false
 
       - name: Prepare complete Git diff in batches
+        if: steps.source.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/opencode-pr-review-runner.mjs prepare
 
       - name: Install OpenCode V2
+        if: steps.source.outputs.number != ''
         run: npm install --global @opencode/cli@2.4.5
 
       - name: Review every batch and generate analysis
+        if: steps.source.outputs.number != ''
         id: review
         timeout-minutes: 330
         env:
@@ -46,20 +70,20 @@ jobs:
         run: node .github/scripts/opencode-pr-review-runner.mjs review
 
       - name: Assemble complete analysis report
-        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && steps.source.outputs.number != '' }}
         run: node .github/scripts/opencode-pr-review-runner.mjs report
 
       - name: Upload complete report
         id: artifact
-        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && steps.source.outputs.number != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: opencode-pr-review-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: opencode-pr-review-${{ steps.source.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/opencode-pr-review/report.md
           if-no-files-found: error
 
       - name: Publish or update the single PR comment
-        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && steps.source.outputs.number != '' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REPORT_URL: ${{ steps.artifact.outputs.artifact-url }}
@@ -74,5 +98,9 @@ jobs:
               ? fs.readFileSync(summary, 'utf8')
               : '⚠️ 分析报告生成失败，不能据此判断 PR 没有问题。请查看运行日志。';
             if (!process.env.REPORT_URL) report += '\n\n⚠️ 完整报告附件未上传成功，请查看运行日志。';
-            const url = await publishReview(github, context, report, process.env.REPORT_URL);
+            const reviewContext = {
+              repo: context.repo, serverUrl: context.serverUrl, runId: context.runId,
+              payload: JSON.parse(fs.readFileSync(process.env.REVIEW_EVENT_PATH, 'utf8')),
+            };
+            const url = await publishReview(github, reviewContext, report, process.env.REPORT_URL);
             core.info(url ? 'Review comment: ' + url : 'Skipped: PR closed or a newer commit exists');

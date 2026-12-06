@@ -2,6 +2,8 @@
 
 工作流在 PR 新建、重新打开和推送新提交时，用中文分析本次变更。同一 PR 只维护一条带有 `<!-- opencode-pr-review -->` 标记的 `github-actions[bot]` 评论，后续提交更新这条评论；不会修改 PR 代码、标题、描述或其他人的评论。发布前会检查 PR 仍然打开，且提交 SHA 没有变化，避免发布旧结果。
 
+触发分两步：`pull_request` 运行一个无权限、无密钥且不检出代码的轻量请求，完成后由 `workflow_run` 在默认分支执行实际审查和评论。审查不等待仓库其它 CI 测试，不需要启用 `pull_request_target` 或添加对应的事件策略例外；外部 fork 的 PR 仍可使用。有合并冲突的 PR 需先解决冲突，普通 `pull_request` 工作流才会运行。
+
 ## 启用和模型密钥
 
 1. 由有权限的维护者将本配置合并到上游默认分支，并允许仓库运行所引用的 GitHub Actions。
@@ -26,7 +28,7 @@ OpenCode 逐批续接同一会话，分析逻辑、安全、边界条件和兼�
 
 ## 可信代码与执行边界
 
-工作流使用 `pull_request_target`，只检出该事件的可信 base 提交（`github.sha`）。PR head 仅作为裸 Git 对象读取，不检出、不执行其中的代码、脚本、依赖安装或工作流，也不采用 PR 提供的 OpenCode 配置。
+实际审查工作流使用 `workflow_run`，只检出该事件的默认分支提交（`github.sha`）。它核对发起请求的 workflow 路径，并从 GitHub API 重新确认 PR 的仓库、分支、当前提交和打开状态；不读取请求 workflow 的附件、缓存或输出。PR head 仅作为裸 Git 对象读取，不检出、不执行其中的代码、脚本、依赖安装或工作流，也不采用 PR 提供的 OpenCode 配置。
 
 `github-review` 代理默认拒绝工具，仅允许仓库内的 `read`、`glob` 和 `grep`，并拒绝 `.git/*` 读取和外部目录访问。PR 内容被标记为不可信数据。GitHub 令牌只用于差异准备和可信发布步骤，模型步骤只接收模型密钥。工作流引用的 Actions 按提交 SHA 固定。
 

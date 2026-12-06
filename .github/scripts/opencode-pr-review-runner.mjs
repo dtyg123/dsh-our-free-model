@@ -91,7 +91,7 @@ export function reviewSource(event, repository, serverUrl) {
 }
 
 async function prepare(inputDir, outputDir) {
-  const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+  const event = JSON.parse(readFileSync(process.env.REVIEW_EVENT_PATH ?? process.env.GITHUB_EVENT_PATH, 'utf8'));
   const { pr, remote } = reviewSource(event, process.env.GITHUB_REPOSITORY, process.env.GITHUB_SERVER_URL);
   const bare = join(outputDir, 'objects.git');
   const diff = join(outputDir, 'complete.diff');
