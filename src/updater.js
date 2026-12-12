@@ -77,7 +77,11 @@ export const DEFAULT_MANIFEST_SOURCES = [
  * itself — whoever forges the manifest forges the hashes. This key is the step
  * the forger cannot take.
  */
-export const PINNED_MANIFEST_PUBLIC_KEY = 'MCowBQYDK2VwAyEAeLdSVwYFyazc2PIBC0oLsvo4LghGEQz9iXIl3CqRuXI='
+// Fork trust root: this fork publishes its own releases with its own Ed25519
+// key (the upstream private key is not available to it). Historical 1.3.1/2.5.9
+// manifests stay verifiable only through their pinned fixtures; clients installed
+// from this fork trust this key.
+export const PINNED_MANIFEST_PUBLIC_KEY = 'MCowBQYDK2VwAyEAHBNp6l/aSUzJEKxGJUjIDlIiYH5dgmb59RLYnL1EoP8='
 
 /** The manifest fields a signature covers, in canonical (sorted-key) JSON. */
 const SIGNED_FIELDS = ['version', 'base', 'publishedAt', 'notes', 'files', 'minSupported']
