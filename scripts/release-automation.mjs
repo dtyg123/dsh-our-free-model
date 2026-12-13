@@ -237,8 +237,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const release = inspectRelease(process.env.RELEASE_TAG)
     if (command === 'publish') {
       publishRelease(release, process.env.GITHUB_REPOSITORY, process.env.RELEASE_ASSETS)
-      const { applyBetaReleasePolicy } = await import('./beta-release.mjs')
-      applyBetaReleasePolicy(release, process.env.GITHUB_REPOSITORY)
     }
     else {
       console.log(JSON.stringify(release, null, 2))
