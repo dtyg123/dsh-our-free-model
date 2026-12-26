@@ -13,12 +13,30 @@ import { openCandidateOperations } from './candidate-operations.mjs'
 import { RESOURCE_RESPONSE } from './candidate-operations.mjs'
 import { createCandidateLifecycle } from './candidate-lifecycle.mjs'
 import { bounded } from '../agent-runtime/core/guards.mjs'
+import { writeAtomic } from './install/disk.mjs'
+import { builtinUpgrade, builtinUpgradeCandidates } from './builtin-catalog.mjs'
+
+const pendingBindings = new WeakMap()
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : value && typeof value === 'object'
   ? `{${Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value)
 const digest = value => crypto.createHash('sha256').update(canonical(value)).digest('hex')
 const idPattern = /^[a-z][a-z0-9-]{1,63}$/
 const trustedJsonFailurePolicy = 'trusted-json-error-classifier'
+
+function validateReadResult(method, result, providerId, ref) {
+  if (method === 'usage.read') {
+    assertContract('UsageSnapshot', result)
+    if (accountKey(result.accountRef) !== accountKey(ref)) throw platformError('CANDIDATE_ACCOUNT_SCOPE_DENIED')
+    return result
+  }
+  if (!Array.isArray(result)) throw platformError('CANDIDATE_INVALID_MODELS')
+  for (const model of result) {
+    assertContract('ModelDescriptor', model)
+    if (model.providerId !== providerId || model.accountRef && accountKey(model.accountRef) !== accountKey(ref)) throw platformError('CANDIDATE_ACCOUNT_SCOPE_DENIED')
+  }
+  return result
+}
 
 function endpointProfile(registration, endpointId) {
   const profiles = registration?.requestProfiles
@@ -160,7 +178,18 @@ export function prepareCandidateDirectory(directory, options) {
     if (fs.existsSync(marker)) {
       if (!fs.lstatSync(marker).isFile() || fs.lstatSync(marker).isSymbolicLink() || fs.statSync(marker).size > 4096) throw platformError('CANDIDATE_DIRECTORY_UNSAFE')
       const previous = JSON.parse(fs.readFileSync(marker, 'utf8'))
-      if (canonical(previous) !== canonical(binding)) throw platformError('CANDIDATE_DIRECTORY_BINDING_MISMATCH')
+      if (canonical(previous) !== canonical(binding)) {
+        const upgrade = builtinUpgrade(options.installation)
+        const compatible = upgrade && options.purpose === 'product' && options.id === `production-${process.platform}-${process.arch}`
+          && upgrade.directory === root && digest(upgrade.current) === binding.installationSha256
+          ? builtinUpgradeCandidates(upgrade).find(candidate =>
+            canonical(previous) === canonical({ ...binding, installationSha256: digest(candidate.previous) }))
+          : undefined
+        if (!compatible) {
+          throw platformError('CANDIDATE_DIRECTORY_BINDING_MISMATCH')
+        }
+        pendingBindings.set(options.installation, { root, previous, binding })
+      }
       return binding
     }
     if (fs.readdirSync(root).length) throw platformError('CANDIDATE_REQUIRES_EMPTY_ISOLATED_DIRECTORY')
@@ -176,6 +205,12 @@ export async function openCandidateHost({ directory, options, extensions, ready,
   if (!['mechanism-fixtures', 'product'].includes(options?.purpose) || !extensions?.native) throw platformError('NATIVE_CANDIDATE_NOT_READY')
   await ready
   const runtime = extensions.native, providers = new Map(), lifecycle = createCandidateLifecycle({ drainTimeoutMs: options.drainTimeoutMs })
+  const packageBindings = new Map()
+  let hookPackageIds = []
+  const hookPackagesOf = installed => installed
+    .filter(item => item.enabled && options.permissionGrants?.[item.manifest.id]?.includes('hooks') &&
+      packageBindings.get(item.manifest.id)?.artifactDigest === item.artifactDigest)
+    .map(item => item.manifest.id)
   let authority, transport, providerState, agentServices, operationServices, packageServices
   try {
   providerState = await openProviderState({ directory: path.join(directory, 'native-provider-state') })
@@ -185,9 +220,30 @@ export async function openCandidateHost({ directory, options, extensions, ready,
       onChanged: async snapshot => {
         await authority?.reconcilePackagePurges(snapshot.credentialEpochs ?? {})
         await providerState?.reconcilePackagePurges(snapshot.credentialEpochs ?? {})
-        transport?.replaceAllowedOrigins([...new Set(runtime.listInstalled().filter(item => item.enabled).flatMap(item => item.manifest.permissions.network))].filter(origin => /^https?:/.test(origin)))
+        const installed = runtime.listInstalled()
+        hookPackageIds = hookPackagesOf(installed)
+        transport?.replaceAllowedOrigins([...new Set(installed.filter(item => item.enabled).flatMap(item => item.manifest.permissions.network))].filter(origin => /^https?:/.test(origin)))
+      },
+      initializePackage: async (packageId, artifactDigest) => {
+        const result = await options.initialize?.({ packageIds: [packageId], artifactDigest, isPackageEnabled: id => id === packageId && runtime.describe(id).enabled })
+        if (result && Array.isArray(result.matchedPackageIds) && !result.matchedPackageIds.includes(packageId)) {
+          throw Object.assign(new Error('NATIVE_PACKAGE_INITIALIZER_UNAVAILABLE'), { code: 'NATIVE_PACKAGE_INITIALIZER_UNAVAILABLE' })
+        }
       },
     })
+    const pending = pendingBindings.get(options.installation)
+    if (pending) {
+      if (pending.root !== path.resolve(directory)) throw platformError('CANDIDATE_DIRECTORY_BINDING_MISMATCH')
+      const name = '.ofm-native-candidate.json'
+      const previous = JSON.parse(fs.readFileSync(path.join(pending.root, name), 'utf8'))
+      if (canonical(previous) !== canonical(pending.previous)) throw platformError('CANDIDATE_DIRECTORY_BINDING_MISMATCH')
+      const staged = `candidate-${crypto.randomUUID()}.json`
+      await writeAtomic(pending.root, staged, pending.binding)
+      try { await fs.promises.rename(path.join(pending.root, staged), path.join(pending.root, name)) }
+      finally { await fs.promises.unlink(path.join(pending.root, staged)).catch(() => {}) }
+      pendingBindings.delete(options.installation)
+    }
+    await options.reconcileBuiltins?.(runtime.listInstalled())
   }
   for (const item of runtime.listInstalled()) for (const kind of ['providers', 'channels']) for (const row of item.manifest.contributes[kind] ?? []) {
     providers.set(JSON.stringify([item.manifest.id, row.id]), { kind, descriptor: row })
@@ -199,15 +255,16 @@ export async function openCandidateHost({ directory, options, extensions, ready,
   }
   // WebSocket origins belong to their dedicated private port, not the HTTP
   // transport's origin set. A valid WSS contribution must not break startup.
-  const origins = [...new Set(runtime.listInstalled().flatMap(item => [...item.manifest.permissions.network, ...grantedOrigins(item.manifest.id)]))].filter(origin => /^https?:/.test(origin))
+  const initialPackages = runtime.listInstalled()
+  const origins = [...new Set(initialPackages.flatMap(item => [...item.manifest.permissions.network, ...grantedOrigins(item.manifest.id)]))].filter(origin => /^https?:/.test(origin))
   const authBindings = new Map((options.trustedProviders ?? []).map(item => [JSON.stringify([item.packageId, item.providerId]), item.artifactDigest]))
   if (authBindings.size !== (options.trustedProviders ?? []).length) throw platformError('CANDIDATE_ADAPTER_IDENTITY_MISMATCH')
-  const packageBindings = new Map()
   for (const registration of options.trustedPackages ?? []) {
     const installed = runtime.describe(registration.packageId)
     if (packageBindings.has(registration.packageId) || !registration.artifactDigest || installed.artifactDigest !== registration.artifactDigest) throw platformError('CANDIDATE_ADAPTER_IDENTITY_MISMATCH')
     packageBindings.set(registration.packageId, registration)
   }
+  hookPackageIds = hookPackagesOf(initialPackages)
     const signers = { ...(options.signers ?? {}) }, scopedSignerIds = new Map()
     for (const registration of options.trustedProviders ?? []) {
       const local = new Map(), identity = JSON.stringify([registration.packageId, registration.providerId])
@@ -248,12 +305,12 @@ export async function openCandidateHost({ directory, options, extensions, ready,
     options.bindAuthAuthority?.(authority)
     // Package initialization may restore private encrypted state and derive its
     // request profiles. Bind the existing authority before doing either.
-    await options.initialize?.()
+    await options.initialize?.({ isPackageEnabled: packageId => runtime.describe(packageId).enabled })
     const bindings = new Map(), registrations = new Map()
     for (const registration of options.trustedProviders ?? []) {
       const { packageId, providerId, artifactDigest, adapter, credentialBindings, callbackUris, requirements, requestProfiles, services } = registration
       const installed = runtime.describe(packageId), provider = providers.get(JSON.stringify([packageId, providerId]))
-      if (!provider || !installed.enabled || !artifactDigest || installed.artifactDigest !== artifactDigest) throw platformError('CANDIDATE_ADAPTER_IDENTITY_MISMATCH')
+      if (!provider || !artifactDigest || installed.artifactDigest !== artifactDigest) throw platformError('CANDIDATE_ADAPTER_IDENTITY_MISMATCH')
       // Account-free tools have discovery metadata but no sign-in flow.
       // Preserve their bound services without manufacturing an auth adapter.
       if (!(installed.manifest.kind === 'tool' && adapter == null && provider.descriptor.authMethods.length === 0)) {
@@ -270,14 +327,14 @@ export async function openCandidateHost({ directory, options, extensions, ready,
       failures.push({ code, occurredAt: Date.now() })
       if (failures.length > 64) failures.shift()
     }
-    const check = (packageId, providerId, action = 'use') => {
+    const check = (packageId, providerId, action = 'use', registering = false) => {
       if (closed) throw platformError('CANDIDATE_CLOSED')
       packageServices?.assertUsable()
       assertContract('AccountRef', { packageId, providerId, accountId: 'scope' })
       assertIdentityAllowed({ packageId, providerId }, action, identityPolicy)
       const installed = runtime.describe(packageId)
       const matches = ['providers', 'channels'].flatMap(kind => (installed.manifest.contributes[kind] ?? []).filter(row => row.id === providerId).map(descriptor => ({ kind, descriptor })))
-      if (matches.length !== 1 || !installed.enabled) throw platformError('CANDIDATE_PROVIDER_UNAVAILABLE')
+      if (matches.length !== 1 || !installed.enabled && !registering) throw platformError('CANDIDATE_PROVIDER_UNAVAILABLE')
       requireAdmission(installed.manifest, action, identityPolicy)
       return { ...matches[0], installed }
     }
@@ -416,7 +473,7 @@ export async function openCandidateHost({ directory, options, extensions, ready,
         const transform = services?.responseTransforms?.[trusted.profile.responseTransformId]
         if (trusted.profile.responseTransformId && typeof transform !== 'function') throw platformError('CANDIDATE_RESPONSE_TRANSFORM_NOT_READY')
         const stream = transport.execute(trusted.prepared, { ...transportOptions(envelope.accountRef, currentSummary), credentialBindings: trusted.credentialBindings, requirements: trusted.requirements,
-          ...(trustedHttpFailure ? { trustedHttpFailure } : {}), ...(transform ? { trustedResponseTransform: { transform, requestId: envelope.requestId, responseProtocol: trusted.prepared.responseProtocol } } : {}),
+          ...(trustedHttpFailure ? { trustedHttpFailure } : {}), ...(transform ? { trustedResponseTransform: { transform, requestId: envelope.requestId, responseProtocol: trusted.prepared.responseProtocol, model: envelope.modelId } } : {}),
           ...(recovery ? { retry: { maxAttempts: 1 } } : {}), signal: activeSignal, timeoutMs: envelope.timeoutMs })
         return { stream, recovery, failure: () => failure }
       }
@@ -560,16 +617,10 @@ export async function openCandidateHost({ directory, options, extensions, ready,
         const summary = await prepareAccount(ref, signal, method), context = serviceContext(ref, summary, signal)
         const services = registrations.get(JSON.stringify([packageId, providerId]))?.services
         const serviceMethod = services?.services?.read?.methods?.[method]
-        if (context && typeof serviceMethod === 'function') {
-          const result = await serviceMethod(params, context)
-          if (method === 'usage.read') assertContract('UsageSnapshot', result)
-          else if (!Array.isArray(result)) throw platformError('CANDIDATE_INVALID_MODELS')
-          return result
-        }
-        const result = await runtime.invoke({ packageId, kind, id: providerId, method, input: params, accountRef: ref, signal })
-        if (method === 'usage.read') { assertContract('UsageSnapshot', result); if (accountKey(result.accountRef) !== accountKey(ref)) throw platformError('CANDIDATE_ACCOUNT_SCOPE_DENIED') }
-        else { if (!Array.isArray(result)) throw platformError('CANDIDATE_INVALID_MODELS'); for (const model of result) { assertContract('ModelDescriptor', model); if (model.providerId !== providerId || model.accountRef && accountKey(model.accountRef) !== accountKey(ref)) throw platformError('CANDIDATE_ACCOUNT_SCOPE_DENIED') } }
-        return result
+        const result = context && typeof serviceMethod === 'function'
+          ? await serviceMethod(params, context)
+          : await runtime.invoke({ packageId, kind, id: providerId, method, input: params, accountRef: ref, signal })
+        return validateReadResult(method, result, providerId, ref)
       }
       throw platformError('CANDIDATE_METHOD_NOT_READY')
     }
@@ -591,9 +642,8 @@ export async function openCandidateHost({ directory, options, extensions, ready,
       return result
     }
     const applyHooks = (event, context = {}) => lifecycle.read(async () => {
-      const packageIds = [...packageBindings.keys()].filter(id => runtime.describe(id).enabled && (options.permissionGrants?.[id] ?? []).includes('hooks'))
-      if (!packageIds.length) return { event, cancelled: false, outcomes: [] }
-      return agentServices.hooks.dispatch(event, { scope: { packageIds, permissions: ['hooks'] }, signal: context.signal, hostContext: { ...context, hostDerived: true } })
+      if (!hookPackageIds.length) return { event, cancelled: false, outcomes: [] }
+      return agentServices.hooks.dispatch(event, { scope: { packageIds: hookPackageIds, permissions: ['hooks'] }, signal: context.signal, hostContext: { ...context, hostDerived: true } })
     })
     // Live provider scopes. The product host installs through the store, so the
     // provider set changes while the process is up; a caller that captured it at

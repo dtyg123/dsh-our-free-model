@@ -10,6 +10,7 @@
  * @module src/upstream.js
  */
 
+import { normalizeEacId } from './eac-compat.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -157,7 +158,11 @@ function rememberSession(seed, id, file) {
   try {
     if (file === undefined) return
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    const temp = `${file}.tmp`
+    // Per-process staging name, like the announcement cache: two instances
+    // (an Electron kernel and a plugin host, two kernels) write this map at
+    // once, and a shared temp path let their writes truncate each other's
+    // half-finished JSON right before it was renamed into place.
+    const temp = `${file}.${process.pid}.tmp`
     fs.writeFileSync(temp, JSON.stringify({ version: 2, at: Date.now(), sessions: Object.fromEntries(sessions) }, undefined, 2))
     fs.renameSync(temp, file)
   } catch { /* non-fatal: the id still works, it just will not survive a restart */ }
@@ -198,7 +203,7 @@ export function sessionForConversation(sessionId, { storePath = sessionStorePath
 
 /** Strip a trailing "(level)" thinking suffix so lookups hit the base id. */
 export function baseModelId(model) {
-  return String(model ?? '').replace(/\([^()]+\)\s*$/, '').trim()
+  return normalizeEacId(String(model ?? '').replace(/\([^()]+\)\s*$/, '').trim())
 }
 
 function isMuseSpark(modelId) {

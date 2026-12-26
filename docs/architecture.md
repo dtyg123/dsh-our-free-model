@@ -30,8 +30,8 @@ src/local-optimize.js 五个本地应答：额度探测、命令前缀、会话�
 src/combos.js 降级链：虚拟清单行、两种策略、容量取交集
 src/route/classify.js 全车道统一的失败词汇与冷却策略
 src/trust.js 插件路由的请求信任围栏（connection 服务桥 + 结构化围栏）
-index.js SSE 推送枢纽（createPushHub，原 src/push.js 已并入）：公告到达、更新可用、升级完成
-src/feed.js 远程公告 feed：多源拉取、校验、缓存、到达检测
+index.js SSE 推送枢纽（createPushHub，原 src/push.js 已并入）：版本公告到达、更新可用、升级完成
+src/feed.js 版本更新后的 GitHub 发布产物公告、反馈客户端与旧手工公告解析器（运行时不再轮询手工公告）
 src/updater.js 应用内升级：清单校验、SHA-256 分级校验、备份、原子替换、回滚
 src/reload.js 自热重载：镜像内核 HMR 的缓存清除 + 重导入 + 重注册 + 回滚序列
 client.js 浏览器半身：手写 ModuleLoader bundle，无构建步骤
@@ -46,7 +46,66 @@ client.js 浏览器半身：手写 ModuleLoader bundle，无构建步骤
 
 **以结构化方式实现适配器，不 import @deepseek-ai/dsh-llm。** 内核从不执行 instanceof
 检查，因此鸭子类型即可满足。这使插件不必将依赖固定在特定内核版本上，也是同一份代码能同时
-运行于 0.1.5 与 0.1.7 的原因。
+运行于多个内核系列的原因。`adapter/kernel.js` 仅对 attribution helper 做可失败的延迟导入；
+注册、模型目录、消息和流均通过宿主 `ctx` 的结构化契约接入，不新增运行时硬依赖。
+
+### 内核兼容矩阵（2026-12-25）
+
+当前离线契约验证目标为 `@deepseek-ai/dsh-llm` **0.2.2-rc.5**、**0.3.0-rc.1** 和 **0.4.0-alpha.1**。
+`llm`、`commands`、`credentials` 的 peer 范围保留原有系列，并加入 `^0.3.0-rc.1` 与 `^0.4.0-alpha.1`。
+Cordis 的 `^4.0.2` 已包含三版内核分别要求的 4.1 / 4.2 系列，Schemastery 的
+`^3.18.4` 已包含 3.19 / 3.20 系列。0.4.0-alpha.1 宿主实际搭载
+`@deepseek-ai/cordis ~4.2.2-alpha.3` 与 `@deepseek-ai/schemastery ~3.20.2-alpha.3`，但
+`@deepseek-ai/dsh-app-boot@0.4.0-alpha.1` 的 `evaluatePluginCompatibility()` 只按运行时版本校验
+`@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的 peer 声明，不校验 Cordis / Schemastery，因此这两项范围保持不变。
+宿主负责提供成套内核依赖。开发用
+`dsh-llm-legacy` 及其 overrides 继续固定在 0.1.5-rc.2。lockfile 只同步根包的三项
+peer 声明，没有重解依赖树或替换已锁定包。
+
+本次比较的是三个真实 npm tarball 的 package.json、导出表、类型声明及运行时：
+
+| 接口 | 0.2.2-rc.5 → 0.3.0-rc.1 | 插件处理 |
+| --- | --- | --- |
+| `exports`、根 `lib/types/index.d.ts` | **破坏性**：删除 `./brand` 子路径，根导出删除 `normalizeApiKey`、`assertUsableApiKey` 及 API Key 类型 | 当前插件与渠道包不消费被删除项；标识符构造器仍由根模块导出 |
+| `imageRequestTarget()` | **破坏性**：返回预算字段从 `maxBytes` 改为 `maxImageBytes` / `imageTargetBytes`；方法签名引用外部 attachment 类型，单看签名看不出差异 | 结构化适配器补齐此方法，同时返回两套字段，尺寸和预算保留归一化原图值；不按版本号分支 |
+| `lib/types/types.d.ts` | 补充品牌类型重导出；更新图片估算与 system prompt 能力说明，GenerateOptions / StreamChunk 结构保持兼容 | 继续使用结构化消息和事件；不声明新增的原生 system prompt 更新能力 |
+| `lib/types/message.d.ts` | 新增 system prompt `complete` / `reset` / `sections` 元数据和 `extractTextContent`、图片预算助手的子路径导出 | 已有内容投影不依赖这些来源元数据；不从根模块假定取得新增助手 |
+| `lib/types/assistant-stream.d.ts` | 品牌类型的导入位置调整，流记录与事件契约未变 | 用真实子路径运行时验证流压缩及展开往返 |
+| `./remote` / `./typert` | 两份 `.d.ts` 分别逐字相同；remote JS 仅来源位置变化，host JS 的反射元数据新增目录查询方法、system prompt 类型及新版图片目标类型 | 不依赖 Typert 内部反射布局；本次未启动 IPC |
+| `LlmRuntime` | 新增 `isModelInCatalog()`；注册 handle 的 `replace()` / disposer 和 `llm/adapters-updated` 均保留 | 真实运行时验证注册、替换、事件、释放、目录、准备及流派发 |
+
+0.3.0-rc.1 → 0.4.0-alpha.1 的比较结果：
+
+| 接口 | 0.3.0-rc.1 → 0.4.0-alpha.1 | 插件处理 |
+| --- | --- | --- |
+| 根导出表、`./message`、`./assistant-stream` | 根 `lib/index.js` 导出表逐字相同，`message` 与 `assistant-stream` 的 `.d.ts` / `.js` 字节相同，OFM 使用的运行时导出全部保留 | 无需改动插件或渠道包，真实运行时逐一核验导出与流往返 |
+| `lib/types/brand.d.ts`、`index.d.ts`、`types.d.ts` | **新增（兼容）**：`ProviderTraceId` 品牌类型、`LlmFailure.traceId`、`LlmErrorOptions.traceId`、finish 的 `requestId` / `traceId`、`max-tokens` 的 `maxTokens`，并新增 `output-cap` 子模块 | 均为可选字段，OFM 按 `reason.kind` 判断终止原因，不依赖新字段；`ProviderTraceId` 仅导出类型，没有构造器 |
+| `LlmRuntime.adapterStream()` | **行为新增**：请求声明 `maxTokens` 且模型声明 `contextWindow` 时，按估算输入把发给适配器的 `maxTokens` 下调（留出四分之一余量、上限 32,768、下限 1,024），并在 `max-tokens` 终止原因上标注实际下调值 | 结构化适配器读取 `options.maxTokens` 与上下文窗口，兼容该行为，不按版本号分支 |
+
+宿主接线仍只强依赖 `llm`。`webServer` 和 `credentials` / `commands` / `llm` 分别由
+独立的 `ctx.inject()` fiber 延迟挂载，`ctx.on()`、`ctx.effect()` 管理事件和释放。
+账号桥通过 `ctx.get('accountPool')` 按需查询可选服务，避免从仅注入 `llm` 的父 fiber
+直读 `ctx.accountPool` 被 Cordis 拒绝。凭据仍由渠道适配器调用 scoped
+`ctx.credentials.resolve(credentialRef)`，不另建文件读取路径。
+
+离线复验：把三个 tarball 放在仓库 `.verify/dsh-kernel/`，执行
+`node --test scripts/dsh-kernel-contract-test.mjs`。脚本校验 SHA-256 后在该目录内临时
+解包并清理，不安装依赖、不联网；由于 CI 不携带这些 tarball，该矩阵不加入通用测试入口。
+本次输入摘要如下：
+
+- 0.2.2-rc.5：`3ec97fce9c4f53404277cedcc192c8dc0205c94fcb4d8a87672f44f1b56e13f7`
+- 0.3.0-rc.1：`c613d628ee856e580518ddfd750849dea909c47fbc5c80416e5eeb24b586adae`
+- 0.4.0-alpha.1：`031e2e4ce3ec168aad3f75a888e8984e6b3aea468db156d03ae216f5e7b38e4d`
+
+验证边界：测试执行真实 LlmRuntime / LlmAdapter 方法、真实渠道 bundle，以及 message /
+assistant-stream 子路径模块；外部 `dsh-error` 错误基类使用最小 shim，Cordis 注入、effect
+和事件使用最小宿主，省略 Typert 服务构造与传输。渠道包的 Cordis / 凭据品牌构造 /
+配置 schema 使用测试替身，实际凭据解析由内存服务承接。测试覆盖缺少可选服务时插件可加载、
+web 服务延迟挂载、账号池查询、TRAE 请求读取 `TRAE_ACCESS_TOKEN` 后因无凭据终止。
+当前产品入口及渠道包虽声明 `commands`，没有实际命令注册调用；测试的命令注册由显式
+fixture 消费者验证注入和清理，不能作为产品 slash command 验收。
+仍需在三个版本的真实桌面端完成安装/升级、Cordis 生命周期、命令运行时、凭据持久化、
+附件编码及真实对话验证；本次未启动桌面端或访问用户 profile。
 
 **使用自有 JSON 存储，不接入 settings seam。** settings 注册 API 在两版内核间不一致；
 私有 JSON 存储行为一致，且转发 Key 存放于 0600 权限文件中，不进入任何共享设置文档。

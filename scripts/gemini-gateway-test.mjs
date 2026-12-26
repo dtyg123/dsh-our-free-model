@@ -172,6 +172,49 @@ try {
     await response.text()
   })
 
+  await check('an echoed minted call id does not collide with the next anonymous call', async () => {
+    let ids = []
+    run = async request => {
+      ids = request.messages.flatMap(message => (Array.isArray(message.content) ? message.content : [])
+        .filter(part => part.type === 'tool-call').map(part => part.id))
+      return { text: 'done' }
+    }
+    const response = await post(`${path}:generateContent`, {
+      contents: [
+        { role: 'model', parts: [{ functionCall: { id: 'gemini_call_1', name: 'read', args: { path: 'a' } } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'gemini_call_1', name: 'read', response: { ok: true } } }] },
+        { role: 'model', parts: [{ functionCall: { name: 'read', args: { path: 'b' } } }] },
+      ],
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+    assert.deepEqual(ids, ['gemini_call_1', 'gemini_call_2'])
+  })
+
+  await check('anonymous calls reserve later explicit ids and retain FIFO pairing', async () => {
+    run = async request => {
+      assert.deepEqual(request.messages[0].content.map(call => call.id), ['gemini_call_1', 'gemini_call_0', 'gemini_call_3'])
+      assert.deepEqual(request.messages.slice(1).map(row => row.toolCallId), ['gemini_call_0', 'gemini_call_1', 'gemini_call_3'])
+      return { text: 'done' }
+    }
+    const response = await post(`${path}:generateContent`, { contents: [
+      { role: 'model', parts: [
+        { functionCall: { name: 'read' } },
+        { functionCall: { name: 'read', id: 'gemini_call_0' } },
+        { functionCall: { name: 'read', id: null } },
+      ] },
+      { role: 'user', parts: [
+        { functionResponse: { name: 'read', id: 'gemini_call_0', response: {} } },
+        { functionResponse: { name: 'read', response: {} } },
+        { functionResponse: { name: 'read', response: {} } },
+      ] },
+    ] })
+    assert.equal(response.status, 200, await response.text())
+    const duplicate = { functionCall: { name: 'read', id: 'dup' } }
+    const rejected = await post(`${path}:generateContent`, { contents: [{ role: 'model', parts: [duplicate, duplicate] }] })
+    assert.equal(rejected.status, 400, await rejected.text())
+  })
+
   await check('v1 generation/count aliases and unescaped composite model paths work', async () => {
     run = async request => { assert.equal(request.model, model); return { text: 'alias' } }
     for (const target of [`/v1/models/${encodeURIComponent(model)}`, `/v1beta/models/${model}`]) {
@@ -423,6 +466,32 @@ try {
     assert.equal(events[0].candidates[0].content.parts[0].text, 'started')
     assert.equal(events.at(-1).error.status, 'UNAVAILABLE')
     assert.ok(events.every(event => !event.candidates?.[0]?.finishReason))
+  })
+
+  await check('a nameless call is dropped, not turned into a 502 that discards the answer', async () => {
+    // The harness downgrades a turn with a nameless tool block to max-tokens;
+    // the call itself is unexecutable, not "an undeclared function".
+    run = async () => ({
+      text: 'Here is the plan. ',
+      toolCalls: [{ id: 'call_x', name: '', arguments: '{"file":"a"}' }],
+      usage: { prompt_tokens: 2, completion_tokens: 1 },
+    })
+    const jsonResponse = await post(`${path}:generateContent`, { ...prompt, tools: [tool] })
+    assert.equal(jsonResponse.status, 200)
+    const candidate = (await jsonResponse.json()).candidates[0]
+    assert.deepEqual(candidate.content.parts, [{ text: 'Here is the plan. ' }])
+    assert.equal(candidate.finishReason, 'STOP')
+
+    run = async (request, emit) => {
+      emit({ type: 'text-delta', text: 'Here is the plan. ' })
+      emit({ type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_x', name: '', arguments: '{"file":"a"}' } })
+      return {}
+    }
+    const streamResponse = await post(`${path}:streamGenerateContent?alt=sse`, { ...prompt, tools: [tool] })
+    const events = frames(await streamResponse.text())
+    assert.ok(events.at(-1).error === undefined)
+    assert.deepEqual(events.at(-1).candidates[0].content.parts, [])
+    assert.equal(events.at(-1).candidates[0].finishReason, 'STOP')
   })
 
   await check('invalid/undeclared output calls fail explicitly; streaming arguments are bounded', async () => {

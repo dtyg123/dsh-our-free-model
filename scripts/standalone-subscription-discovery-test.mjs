@@ -9,12 +9,15 @@ export async function verifySubscriptionDiscovery() {
   const { transformSync } = require('esbuild')
   const agents = fs.readFileSync(new URL('../packages/standalone/frontend/agents.tsx', import.meta.url), 'utf8')
   const resources = fs.readFileSync(new URL('../packages/standalone/frontend/management.ts', import.meta.url), 'utf8')
-  const code = resources.slice(resources.indexOf('export function useManagementResource')).replace('export ', '')
-    + agents.slice(agents.indexOf('export function Agents')).replace('export ', '')
+  const hook = /^export (function useManagementResource\b[\s\S]*?^\})/m.exec(resources)
+  assert.ok(hook, 'the production management resource hook must be extractable')
+  const resourceCode = transformSync(hook[1], { loader: 'ts' }).code
+  const agentsCode = agents.slice(agents.indexOf('export function Agents')).replace('export ', '')
   const slots = [], effects = [], calls = [], logs = []
   let index = 0, active = false, discoveryFails = false, importFails = false
   const context = {
-    t, AbortController, Promise,
+    t, getLocale: () => 'zh', AbortController, Promise,
+    AgentGraph: 'AgentGraph', Network: 'Network', useAgentGraphSummary: () => ({ counts: {}, refresh() {} }),
     h: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
     useState(initial) {
       const slot = index++
@@ -22,6 +25,19 @@ export async function verifySubscriptionDiscovery() {
       return [slots[slot], value => { slots[slot] = typeof value === 'function' ? value(slots[slot]) : value }]
     },
     useRef(value) { const slot = index++; return slots[slot] ??= { current: value } },
+    useContext() { return true },
+    useDocumentActive() { return true },
+    PageActivity: Symbol('PageActivity'),
+    useResource() { return { data: undefined, error: undefined, pending: false } },
+    deduplicate(_key, request) { return request() },
+    resources: new Map(),
+    Resource: class {
+      constructor(options) { this.options = options }
+      start() { void this.options.request(new AbortController().signal); return () => {} }
+      refresh() { return this.options.request(new AbortController().signal) }
+      reset() {}
+      read() { return { pending: false } }
+    },
     useCallback(callback, deps) {
       const slot = index++, previous = slots[slot]
       if (previous && deps.every((value, offset) => value === previous.deps[offset])) return previous.value
@@ -51,7 +67,8 @@ export async function verifySubscriptionDiscovery() {
   }
   for (const name of ['Badge', 'Button', 'Input', 'Switch', 'Monitor', 'RefreshCw', 'CircleAlert', 'Terminal', 'Clock3', 'FolderSearch', 'Plus', 'Upload', 'Search', 'Check', 'KeyRound', 'ClientRow', 'ImportSubscription']) context[name] = name
   vm.createContext(context)
-  vm.runInContext(transformSync(code + '\nglobalThis.testAgents = Agents', { loader: 'tsx', jsxFactory: 'h' }).code, context)
+  vm.runInContext(resourceCode, context)
+  vm.runInContext(transformSync(agentsCode + '\nglobalThis.testAgents = Agents', { loader: 'tsx', jsxFactory: 'h' }).code, context)
   const render = () => { index = 0; return context.testAgents({ summary: { catalog: [] }, active, host: { refresh: async () => {} } }) }
   const flush = async () => { for (const effect of effects.splice(0)) effect(); await new Promise(resolve => setImmediate(resolve)) }
   const nodes = tree => tree && typeof tree === 'object' ? [tree, ...tree.children.flatMap(nodes)] : []

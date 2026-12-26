@@ -14,6 +14,7 @@
  * @module src/probe.js
  */
 
+import { discardResponseBody } from './response-body.js'
 import { applyFingerprint, endpointFor, sessionForConversation, wireFor } from './upstream.js'
 import { CODE, postStreamed } from './http.js'
 import { egressFetch } from './egress.js'
@@ -185,6 +186,8 @@ function stateOf(error) {
  */
 export async function detectEgress({ signal, timeoutMs = 8000 } = {}) {
   for (const source of ECHO_SOURCES) {
+    // Each echo gets a new deadline. A cancelled caller stops the entire list.
+    if (signal?.aborted === true) return undefined
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     timer.unref?.()
@@ -192,8 +195,12 @@ export async function detectEgress({ signal, timeoutMs = 8000 } = {}) {
     signal?.addEventListener('abort', relayAbort, { once: true })
     try {
       const response = await egressFetch(source.url, { signal: controller.signal, redirect: 'error', headers: { accept: 'application/json' } })
-      if (!response.ok) continue
+      if (controller.signal.aborted || !response.ok) {
+        discardResponseBody(response)
+        continue
+      }
       const payload = await response.json()
+      if (controller.signal.aborted) continue
       const ip = source.pick(payload)
       if (typeof ip !== 'string' || ip === '') continue
       const country = source.extra?.(payload)

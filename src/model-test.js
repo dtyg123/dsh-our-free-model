@@ -16,6 +16,7 @@
  * Text-test validation adapted from upstream PR #491; timing, cancellation and
  * persistence complete issue #462.
  */
+import { discardResponseBody } from './response-body.js'
 import { CODE, UpstreamError } from './http.js'
 import { decodeWindow } from './store.js'
 import { windowTokens } from './stream.js'
@@ -40,9 +41,14 @@ export async function measureModelTest(stream, now = Date.now) {
   let usage
   for await (const chunk of stream) {
     if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
-      if (typeof chunk.text === 'string' && chunk.text.length > 0 && firstFrame === undefined) firstFrame = now()
-      if (chunk.type === 'reasoning-delta' && chunk.text?.length > 0) sawReasoning = true
-      if (chunk.type === 'text-delta') text += chunk.text ?? ''
+      if (chunk.text === undefined || chunk.text === null || chunk.text === '') continue
+      if (typeof chunk.text !== 'string') {
+        if (chunk.type === 'text-delta') throw new UpstreamError('Text test returned a non-string text delta', CODE.server)
+        continue
+      }
+      if (firstFrame === undefined) firstFrame = now()
+      if (chunk.type === 'reasoning-delta') sawReasoning = true
+      else text += chunk.text
     }
     if (chunk.type === 'tool-call-delta' || (chunk.type === 'block-end' && chunk.block?.type === 'tool-call'))
       throw new UpstreamError('Text test returned an unexpected tool call', CODE.server)
@@ -129,6 +135,7 @@ export function modelAvailability(id, snapshot, listed = false, { bunAvailable }
     availability: measured?.state ?? 'unknown',
     detail: transportReady ? '' : measured?.detail ?? '', probedAt: measured?.at ?? 0,
     ttftMs: measured?.ttftMs, latencyMs: measured?.latencyMs,
+    ...(typeof measured?.sample === 'string' ? { sample: measured.sample } : {}),
   }
 }
 
@@ -249,10 +256,9 @@ export function perfFrom(entry) {
 
   const series = Array.isArray(entry.recent_success_series) ? entry.recent_success_series : []
   const ticks = series.map(tickOf)
-  // Everything but the in-progress bucket. With a single bucket there is no
-  // complete hour to compare against, so the window rate stands unexamined.
-  const complete = ticks.slice(0, -1).filter(value => value !== null)
-  const reference = complete.length > 0 ? complete[complete.length - 1] : null
+  // The last hour is incomplete. Zero can also mean no traffic, so keep it
+  // in the chart but don't use it as evidence of a change of upstream.
+  const reference = ticks.slice(0, -1).findLast(value => value !== null && value > 0) ?? null
 
   // A window rate that disagrees violently with the recent complete hour
   // describes a window that spanned a change of upstream, not the model as it
@@ -322,7 +328,10 @@ export async function readSeries({ root, modelId, fetch, signal, timeoutMs = MET
   signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const response = await fetch(url, { signal: controller.signal, headers: { accept: 'application/json' } })
-    if (!response.ok) return null
+    if (!response.ok) {
+      discardResponseBody(response)
+      return null
+    }
     const text = await response.text()
     let payload
     try { payload = JSON.parse(text) } catch { return null }
@@ -368,13 +377,20 @@ export async function readPerf({ root, fetch, signal, timeoutMs = METRICS_TIMEOU
   signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const response = await fetch(url, { signal: controller.signal, headers: { accept: 'application/json' } })
-    if (!response.ok) return { models: {} }
+    if (!response.ok) {
+      discardResponseBody(response)
+      return { models: {} }
+    }
     const text = await response.text()
     let payload
     try { payload = JSON.parse(text) } catch { return { models: {} } }
     const rows = payload?.data?.models
     if (!Array.isArray(rows)) return { models: {} }
-    const models = {}
+    // The ids come from the site's JSON, so `__proto__` is a possible key. On a
+    // plain object that assignment hits the prototype setter: the row vanishes
+    // from `Object.keys` and the map's prototype becomes that row's figures.
+    // `src/core/stats.js` uses the same null-prototype map for this reason.
+    const models = Object.create(null)
     for (const row of rows) {
       const id = typeof row?.model_name === 'string' ? row.model_name.trim() : ''
       if (id === '') continue

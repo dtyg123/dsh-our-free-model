@@ -1,16 +1,12 @@
 import { checkedUrl, authorize } from './transport.mjs'
 import { exact, ID, VERSION, HASH, need, objectHash, publicKey } from './security.mjs'
+import { OFFICIAL_REGISTRY_BASES } from '../../registry-locators.js'
 
 export const OFFICIAL_AUTHORITY = 'ofm-official'
 export const OFFICIAL_PUBLIC_KEY = 'MCowBQYDK2VwAyEA7jxuBMdejAlGd9EnkxEpqKpAnxT8vr3sdVBFHxssy/U='
 export function officialTrust() { return { authorities: [{ id: OFFICIAL_AUTHORITY, keys: [{ id: 'registry-ed25519-1', spki: OFFICIAL_PUBLIC_KEY }] }] } }
 export function officialSources() {
-  const bases = [
-    'https://raw.githubusercontent.com/Ebony-Vinyl/ofm-extensions/main/',
-    'https://cdn.jsdelivr.net/gh/Ebony-Vinyl/ofm-extensions@main/',
-    'https://gcore.jsdelivr.net/gh/Ebony-Vinyl/ofm-extensions@main/',
-    'https://gh-proxy.com/https://raw.githubusercontent.com/Ebony-Vinyl/ofm-extensions/main/',
-  ]
+  const bases = OFFICIAL_REGISTRY_BASES
   // The native index first: it is the artifact-bound catalogue, so every entry
   // carries its own file digests, runtime digest and SDK lock, and an install
   // is planned against bytes this host verifies rather than against a single
@@ -36,6 +32,7 @@ export function officialSources() {
       mirrors: bases.map((base, index) => mirror(base, index, 'legacy', 'registry')) },
   ]
 }
+
 export function parseTrust(input = officialTrust()) {
   exact(input, ['authorities']); need(Array.isArray(input.authorities) && input.authorities.length <= 64, 'INVALID_TRUST')
   const result = new Map()

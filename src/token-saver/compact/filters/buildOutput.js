@@ -17,7 +17,9 @@
  *
  * Errors are never capped. A build log with 200 errors is a log where the model
  * needs to know there are 200; hiding the tail would suggest the build is nearly
- * clean.
+ * clean. A warning that opens the same kind of diagnostic keeps its continuation
+ * rows in the warning block, because `warning: unused variable` without
+ * `--> src/main.rs:12` is the same unusable pair as an error without its span.
  *
  * ## What is counted instead
  *
@@ -36,7 +38,7 @@
  */
 
 /** Footer and summary rows: the build's own conclusion, kept verbatim. */
-const SUMMARY_ROW = /^(?:(?:added|removed|changed|audited|installed)\s+\d+\s+package|Finished\s+|BUILD SUCCESS|\d+\s+(?:vulnerabilities|packages?|warnings?|errors?)|Successfully (?:installed|built)|To address .* issues|Run `npm (?:audit|fund)`)|packages are looking for funding/i
+const SUMMARY_ROW = /^(?:(?:added|removed|changed|audited|installed)\s+\d+\s+package|Finished\s+|BUILD SUCCESS|(?:found\s+)?\d+\s+(?:vulnerabilities|packages?|warnings?|errors?)|Successfully (?:installed|built)|To address .* issues|Run `npm (?:audit|fund)`)|packages are looking for funding/i
 
 /** A hard failure row, in any of the toolchains this lane sees. */
 const ERROR_ROW = /^(?:npm (?:ERR!|error)|yarn error|\[ERROR\]|BUILD FAILED)/i
@@ -54,7 +56,7 @@ const DIAGNOSTIC_START = /^error(?:\[|:)/i
 const WARNING_DIAGNOSTIC_START = /^warning(?:\[|:)/i
 
 /** A continuation row of an open diagnostic: an arrow, a gutter or a marker line. */
-const DIAGNOSTIC_CONTINUATION = /^\s*(?:-->|\||\d+\s*\||=)/
+const DIAGNOSTIC_CONTINUATION = /^\s*(?:-->|\||\d+\s*\||=|found\b)/
 
 /** A unit of compilation. */
 const COMPILING_ROW = /^Compiling\s+\S+/i
@@ -75,7 +77,9 @@ export function buildOutput(input) {
   let deprecationCount = 0
   let compiled = 0
   let downloaded = 0
-  let inDiagnostic = false
+  // Count warning headers, not continuation rows. Even a skipped warning owns
+  // its span so those rows cannot appear under errors or end compression.
+  let openDiagnostic = null
 
   let offset = 0
   for (;;) {
@@ -84,11 +88,11 @@ export function buildOutput(input) {
     const row = input.slice(offset, end)
     const text = row.trim()
 
-    if (inDiagnostic && text !== '' && DIAGNOSTIC_CONTINUATION.test(row)) {
-      // Part of the diagnostic that opened above: keep it with its parent.
-      errors.push(row)
+    if (openDiagnostic !== null && text !== '' && DIAGNOSTIC_CONTINUATION.test(row)) {
+      if (openDiagnostic === 'error') errors.push(row)
+      else if (warningCount <= WARNING_SAMPLES) warnings.push(row)
     } else {
-      inDiagnostic = false
+      openDiagnostic = null
       if (ERROR_ROW.test(text)) {
         errors.push(row)
       } else if (DEPRECATION_ROW.test(text)) {
@@ -96,20 +100,22 @@ export function buildOutput(input) {
         if (deprecated.length < DEPRECATION_SAMPLES) deprecated.push(row)
       } else if (WARNING_ROW.test(text)) {
         warningCount += 1
-        if (warnings.length < WARNING_SAMPLES) warnings.push(row)
+        if (warningCount <= WARNING_SAMPLES) warnings.push(row)
       } else if (DIAGNOSTIC_START.test(text) || text.startsWith('error -->')) {
         errors.push(row)
-        inDiagnostic = true
+        openDiagnostic = 'error'
       } else if (WARNING_DIAGNOSTIC_START.test(text) || text.startsWith('warning -->')) {
         warningCount += 1
-        if (warnings.length < WARNING_SAMPLES) warnings.push(row)
-        inDiagnostic = true
+        if (warningCount <= WARNING_SAMPLES) warnings.push(row)
+        openDiagnostic = 'warning'
       } else if (COMPILING_ROW.test(text)) {
         compiled += 1
       } else if (DOWNLOAD_ROW.test(text)) {
         downloaded += 1
       } else if (SUMMARY_ROW.test(text)) {
         summaries.push(row)
+      } else if (text !== '') {
+        return input
       }
     }
 

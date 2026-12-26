@@ -299,6 +299,7 @@ try {
       assert.ok(run.records[0].recoveryId.length > 0)
       assert.equal(run.records[0].recoveryId, run.records[1].recoveryId, '两段属于同一次逻辑调用')
       assert.equal(run.records[0].recoveryScheduled, true)
+      assert.equal(run.records[0].failure?.code, 'STREAM_CUT')
       assert.equal(run.records[1].recoveryAttempt, true)
       assert.equal(run.records[1].recovered, true)
       assert.equal(run.records[0].noUsage, true, '首段缺 usage 必须明确标记')
@@ -364,6 +365,7 @@ try {
       checkFinal(run, 'stop', 2)
       assert.equal(run.chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), ANSWER, '正文必须来自续写段')
       assert.equal(run.records[0].recoveryScheduled, true, '首段须记 recoveryScheduled')
+      assert.equal(run.records[0].failure?.code, 'EMPTY_RESPONSE')
       assert.equal(run.records[0].ok, false, '首段空停不能记成功')
       assert.equal(run.records[1].ok, true)
       assert.equal(run.records[1].recovered, true)
@@ -560,6 +562,46 @@ try {
       const ceiling = run.scenario.requests[1].body.max_tokens
       assert.ok(ceiling > 0 && ceiling <= 4096 - 100, '续写预算必须扣除首段已知输出')
     })
+
+  // #1402: an answer cut by the per-request output ceiling is continued with a
+  // fresh, bounded allowance instead of the already-spent turn budget.
+  for (const model of REPRESENTATIVES) {
+    const wire = wireFor(model)
+    await check(`${wire}: 首段正文撞 max_tokens 会用独立预算续写一次`, async () => {
+      const warnings = []
+      const run = await drive(model, [
+        { body: deltas(wire, { text: 'PART_ONE ' }) + terminal(wire, { reason: 'length', output: 4096 }) },
+        { body: deltas(wire, { text: 'PART_TWO' }) + terminal(wire) },
+      ], { onWarn: message => warnings.push(message) })
+      assert.equal(run.scenario.requests.length, 2, 'one answer continuation is dispatched')
+      assert.equal(run.finish.kind, 'stop', 'the continuation completed the answer')
+      const text = run.chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')
+      assert.match(text, /PART_ONE /)
+      assert.match(text, /PART_TWO/)
+      const continuation = run.scenario.requests[1].body
+      const continuationCeiling = continuation.max_tokens ?? continuation.max_output_tokens
+      assert.ok(continuationCeiling >= 512, 'the continuation gets a usable allowance, not zero')
+      const continuedMessages = continuation.messages ?? continuation.input
+      assert.ok(JSON.stringify(continuedMessages).includes('PART_ONE'), 'the partial answer is fed back')
+      assert.ok(JSON.stringify(continuedMessages).includes('Continue exactly where'), 'the continuation is explicit')
+      assert.equal(run.records[0].recoveryScheduled, true)
+      assert.equal(run.records[0].failure?.code, 'OUTPUT_LIMIT')
+      assert.equal(run.records[1].ok, true)
+      assert.ok(warnings.some(message => /output token ceiling/.test(message)))
+    })
+    await check(`${wire}: 续写段再次撞 max_tokens 保留正文并以 max-tokens 收尾`, async () => {
+      const run = await drive(model, [
+        { body: deltas(wire, { text: 'PART_ONE ' }) + terminal(wire, { reason: 'length', output: 4096 }) },
+        { body: deltas(wire, { text: 'PART_TWO' }) + terminal(wire, { reason: 'length', output: 8192 }) },
+      ])
+      assert.equal(run.scenario.requests.length, 2, 'never more than one continuation')
+      assert.equal(run.finish.kind, 'max-tokens', 'a still-cut continuation is an honest partial answer, not STREAM_CUT')
+      assert.equal(run.finish.failure, undefined)
+      const text = run.chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join('')
+      assert.match(text, /PART_ONE /)
+      assert.match(text, /PART_TWO/)
+    })
+  }
     await check(`${wire}: 已知输出耗尽预算时不续写`, async () => {
       const run = await drive(model, [{ body: deltas(wire, { reasoning: CHECKPOINT }) + usageFrames(wire, 20, 4096) }])
       checkCut(run, 1)
@@ -578,6 +620,11 @@ try {
     await check(`恢复失败 ${label} 不触发整轮重发`, async () => {
       const run = await drive(model, [{ body: deltas(wire, { reasoning: CHECKPOINT }) }, answer])
       checkCut(run)
+      if (label === 'HTTP 429') {
+        assert.equal(run.records[1].failure?.code, 'STREAM_CUT')
+        assert.equal(run.records[1].failure?.status, 429)
+        assert.equal(run.records[1].upstreamCode, 'RATE_LIMIT', '续写最终按断流处理，诊断仍保留上游限流')
+      }
     })
   }
 
@@ -742,6 +789,7 @@ try {
       await Promise.race([Promise.all([pending, returning]), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('return 未取消正在等待的 HTTP')), 600) })])
       assert.equal(run.scenario.requests.length, 1)
       await until(() => run.scenario.responses.size === 0, { what: 'return 关闭 HTTP 连接', timeoutMs: 600 })
+      assert.deepEqual(run.records.map(row => [row.ok, row.aborted, row.failure?.code]), [[false, true, 'ABORTED']])
       assert.equal(run.turns.length, 1)
       assert.deepEqual({ ok: run.turns[0].ok, recovered: run.turns[0].recovered, attempts: run.turns[0].attempts }, { ok: false, recovered: false, attempts: 1 })
     } finally { clearTimeout(timer); cleanup(run) }
@@ -808,7 +856,8 @@ try {
       await fn({ scenario, headers, base: `http://127.0.0.1:${port}`, savedStats })
     } finally {
       if (api) await callRoute(api, 'POST', '/api/our-free-model/settings', { forward: { enabled: false } })
-      for (const dispose of ctx.__disposers.reverse()) dispose()
+      // The Studio disposer flushes its store asynchronously under this home.
+      for (const dispose of ctx.__disposers.reverse()) await dispose()
       for (const timer of scenario.timers) clearTimeout(timer)
       for (const response of scenario.responses) response.destroy()
       forwardScenario = undefined
@@ -858,6 +907,7 @@ try {
         assert.deepEqual(saved.samples.map(row => row.attempt), [0, 1])
         assert.equal(saved.samples[0].recoveryId, saved.samples[1].recoveryId)
         assert.equal(saved.samples[0].recoveryScheduled, true)
+        assert.equal(saved.samples[0].code, 'STREAM_CUT')
         assert.equal(saved.samples[0].noUsage, true)
         assert.equal(saved.samples[1].recovered, true)
         assert.equal(saved.samples[1].recoveryAttempt, true)

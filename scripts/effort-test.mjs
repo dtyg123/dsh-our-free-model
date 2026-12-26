@@ -28,7 +28,7 @@ const check = (name, actual, expected) => {
 const stub = await stubUpstream({ listing: ['mimo-v2.6-flash-free'], answer: () => ({ body: chatFrames('done') }) })
 process.env.OUR_FREE_MODEL_BASE = stub.base
 const { MIN_BUDGET, budgetFor, budgetLadder, effortPatchFor, resolveLevel } = await import('../src/effort.js')
-const { buildCatalog } = await import('../src/catalog.js')
+const { buildCatalog, freeListingRows } = await import('../src/catalog.js')
 const { FreeModelAdapter, ROUTE_MAIN } = await import('../src/adapter.js')
 
 const catalog = id => buildCatalog([id])[0]
@@ -154,8 +154,11 @@ check('and with no fallback it respects the free serving-lane ceiling', budgetFo
 
 {
   const records2 = []
+  const [flat] = buildCatalog(freeListingRows([{
+    id: 'fixture-flat-free', reasoning_efforts: ['none', 'minimal', 'low', 'high'], default_reasoning_effort: 'low',
+  }]))
   const adapter2 = new FreeModelAdapter({
-    state: () => ({ catalog: [DS], membership: { [ROUTE_MAIN]: [DS.id] }, settings: { enabled: true, defaultMaxTokens: DEFAULTS }, attributionUserAgent: 'test/1.0' }),
+    state: () => ({ catalog: [DS, flat], membership: { [ROUTE_MAIN]: [DS.id, flat.id] }, settings: { enabled: true, defaultMaxTokens: DEFAULTS }, attributionUserAgent: 'test/1.0' }),
     recordUsage: record => records2.push(record),
     warn: () => {},
   })
@@ -170,6 +173,10 @@ check('and with no fallback it respects the free serving-lane ceiling', budgetFo
   check('and is recorded without legacy normalization', records2.at(-1).effort, 'max')
   check('the off level sends the wire value, not the word disabled',
     (await sent({ reasoningEffort: 'disabled' })).reasoning_effort, 'none')
+  for (const [level, expected] of [[undefined, 'low'], ['high', 'high'], ['disabled', 'none'], ['minimal', 'minimal']]) {
+    const body = await sent({ model: flat.id, reasoningEffort: level })
+    check('flat listing sends ' + (level ?? 'the default') + ' after caching', body.reasoning_effort, expected)
+  }
 }
 
 // ── DSML leak scrubbing ──────────────────────────────────────────────────────
@@ -216,6 +223,80 @@ check('and with no fallback it respects the free serving-lane ceiling', budgetFo
     const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     check('ordinary markup passes untouched', text, '普通 <div> 标签和结尾的孤立 < 保留')
   })()
+  {
+    const frames = [
+      { type: 'response.output_text.delta', output_index: 0, delta: 'path <' },
+      { type: 'response.output_text.delta', output_index: 1, delta: 'second answer<' },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'a > b done' },
+      { type: 'response.output_text.delta', output_index: 2, delta: '<｜' },
+      { type: 'response.completed', response: { status: 'completed' } },
+    ]
+    const chunks = []
+    const states = []
+    const stream = readStream(frames.map(frame => JSON.stringify(frame)), 'responses', new Map(), undefined, { onState: state => states.push(state) })
+    for await (const chunk of stream) chunks.push(chunk)
+    check('interleaved DSML prefixes resolve only in their own text block',
+      chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => [chunk.index, chunk.text]),
+      [[0, 'path '], [1, 'second answer'], [0, '<a > b done'], [1, '<'], [2, '<｜']])
+    check('each closed block carries its own text including outstanding prefixes',
+      chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block.text),
+      ['path <a > b done', 'second answer<', '<｜'])
+    check('the answer checkpoint includes all visible deltas', states.at(-1).answerText, 'path second answer<a > b done<<｜')
+  }
+  for (const prefix of ['<', '<｜', '<｜DS', '<｜DSML｜']) {
+    for (const leading of ['', 'the answer is 5 ']) {
+      for (const reasoning of ['', 'thinking first']) {
+        const frames = [
+          ...(reasoning ? [JSON.stringify({ choices: [{ delta: { reasoning_content: reasoning } }] })] : []),
+          JSON.stringify({ choices: [{ delta: { content: leading + prefix } }] }),
+          JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        ]
+        const chunks = []
+        const states = []
+        const stream = readStream(frames, 'chat', new Map(), undefined, { onState: state => states.push(state) })
+        let terminal
+        for (;;) {
+          const next = await stream.next()
+          if (next.done) { terminal = next.value; break }
+          chunks.push(next.value)
+        }
+        const label = `EOF prefix ${JSON.stringify(prefix)} with text=${!!leading}, reasoning=${!!reasoning}`
+        check(`${label}: visible deltas`, chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), leading + prefix)
+        check(`${label}: assembled block`, chunks.find(chunk => chunk.type === 'block-end' && chunk.block?.type === 'text')?.block.text, leading + prefix)
+        check(`${label}: sawText`, terminal.sawText, true)
+        check(`${label}: answerText`, terminal.answerText, leading + prefix)
+        check(`${label}: published sawText`, states.at(-1).sawText, true)
+        check(`${label}: one text block`, chunks.filter(chunk => chunk.type === 'block-start' && chunk.blockType === 'text').length, 1)
+      }
+    }
+  }
+  for (const tail of ['<｜DSML｜ calls', '<｜DSML｜invoke name="tool"']) {
+    const frames = [JSON.stringify({ choices: [{ delta: { content: tail } }] }), JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })]
+    const chunks = []
+    const states = []
+    for await (const chunk of readStream(frames, 'chat', new Map(), undefined, { onState: state => states.push(state) })) chunks.push(chunk)
+    check(`unfinished DSML control tail ${tail} is dropped`, chunks.length, 0)
+    check(`unfinished DSML control tail ${tail} never marks sawText`, states.at(-1).sawText, false)
+    check(`unfinished DSML control tail ${tail} never fills answerText`, states.at(-1).answerText, '')
+  }
+  {
+    const frames = [JSON.stringify({ choices: [{ delta: { content: 'abc<' } }] }), JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })]
+    const states = []
+    for await (const chunk of readStream(frames, 'chat', new Map(), undefined, { checkpointLimit: 3, onState: state => states.push(state) })) void chunk
+    check('EOF spill respects the answer checkpoint cap', states.at(-1).answerText, 'abc')
+  }
+  for (const [wire, frames] of [
+    ['messages', [{ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: '<' } }, { type: 'message_stop' }]],
+    ['responses', [{ type: 'response.output_text.delta', output_index: 2, delta: '<' }, { type: 'response.completed' }]],
+  ]) {
+    const chunks = []
+    const states = []
+    for await (const chunk of readStream(frames.map(frame => JSON.stringify(frame)), wire, new Map(), undefined, { onState: state => states.push(state) })) chunks.push(chunk)
+    check(`${wire} EOF prefix opens its original text slot`, chunks.filter(chunk => chunk.type === 'block-start' && chunk.blockType === 'text').length, 1)
+    check(`${wire} EOF prefix closes intact`, chunks.find(chunk => chunk.type === 'block-end' && chunk.block?.type === 'text')?.block.text, '<')
+    check(`${wire} EOF prefix marks sawText`, states.at(-1).sawText, true)
+    check(`${wire} EOF prefix fills answerText`, states.at(-1).answerText, '<')
+  }
 }
 
 await stub.close()

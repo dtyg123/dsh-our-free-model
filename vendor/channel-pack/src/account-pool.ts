@@ -1,11 +1,16 @@
+import { createAccountHealth } from '../../../src/account-health.js'
+import { noteCooldown } from './account-health.js'
 import { Context } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { withCredentialWriteLock } from './credential-write-lock.js'
 import { BackupRecoveryError } from './backup.js'
 import type { StoredTokenCredential } from './credential-expiry.js'
 import { createChannelPackStore, mergeLegacyLoomyLock, sanitizeAccounts, sanitizeDisabledModels, sanitizePermanentLocks } from './channel-pack-store.js'
 import type { ChannelPackStore, ChannelPackState, ModelDisableMap, PermanentLockMap } from './channel-pack-store.js'
 import { createPermanentLockStore } from './permanent-lock-store.js'
 import type { PermanentLockStore } from './permanent-lock-store.js'
+import { RateLimitSpread, createRateLimitSpreadStore, sanitizeRateLimitSpread } from './rate-limit-spread.js'
+import type { RateLimitSpreadConfig, RateLimitSpreadStore } from './rate-limit-spread.js'
 import type {
   ProviderAccountEntry,
   ProviderAccountStatus,
@@ -150,10 +155,25 @@ export class AccountPool {
   private activeRemovals = 0
   /** 锁定表的独立后端（权威落盘点）。 */
   private readonly lockStore: PermanentLockStore
+  /** 「限流打散」三个可选开关的独立文档后端。 */
+  private readonly spreadStore: RateLimitSpreadStore
+  private spreadWrite: Promise<void> = Promise.resolve()
+  /**
+   * 「限流打散」运行期控制器（配置 + 轮转游标 + 延迟窗口）。
+   *
+   * ⚠️ 请求路径（适配器经 `options.accountPool`）与 RPC 读的是**同一个实例**，
+   * 否则会出现「RPC 回显开着、真实请求仍按旧的延迟/选号跑」。
+   */
+  readonly spread: RateLimitSpread
 
-  constructor(private readonly ctx: Context) {
+  readonly health: ReturnType<typeof createAccountHealth>
+
+  constructor(private readonly ctx: Context, onHealth?: (sample: object) => void) {
+    this.health = createAccountHealth({ emit: onHealth })
     this.store = createChannelPackStore(ctx)
     this.lockStore = createPermanentLockStore(ctx)
+    this.spreadStore = createRateLimitSpreadStore(ctx)
+    this.spread = new RateLimitSpread({ config: this.spreadStore.load() })
     if (this.store.kind === 'memory') {
       this.ctx.logger?.warn?.('[channel-pack] 无可用持久化后端，账号列表与模型黑名单仅存在于内存中')
     }
@@ -672,15 +692,21 @@ export class AccountPool {
   }
 
   /** 删除账号（同时清理凭据） */
-  async removeAccount(id: string): Promise<void> {
+  async removeAccount(id: string, options: { persistMissing?: boolean } = {}): Promise<void> {
     this.assertWritable()
     const entry = this.readAccounts().find(a => a.id === id)
-    if (!entry) return
+    if (!entry) {
+      // 上次清理可能在内存删除后、状态落盘时失败。重试只需保存最新快照。
+      if (options.persistMissing) await this.queueStoreSave()
+      return
+    }
     this.activeRemovals++
     try {
-      await this.ctx.credentials.unset(credentialRef(entry.credentialRef)).catch(() => {})
-      // Other account writes may finish while the credential is removed.
-      await this.writeAccounts(this.readAccounts().filter(a => a.id !== id))
+      await withCredentialWriteLock(this.ctx.credentials, entry.credentialRef, async () => {
+        await this.ctx.credentials.unset(credentialRef(entry.credentialRef))
+        // Other account writes may finish while the credential is removed.
+        await this.writeAccounts(this.readAccounts().filter(a => a.id !== id))
+      })
     } finally { this.activeRemovals-- }
   }
 
@@ -930,12 +956,20 @@ export class AccountPool {
    *
    * 在池这一层排除（而非让调用方自己跳过）是必要的：调用方只能拿到
    * 「池认为最优的一个」，无法枚举候选自己去重。
+   *
+   * 「仅用主账号」（`primaryOnly`）打开时**只尝试**手动顺序里第一个启用
+   * 账号：它暂停 / 目标模型限流 / 被 `excludeAccountIds` 排除 / 凭据缺失或
+   * 损坏时直接返回 `null`，不会顺延到备用账号；即使「多账号轮转」也开着，
+   * 同样是本开关优先。关闭时下面的既有候选、轮转与凭据回退逻辑原样生效。
    */
   async getAvailableAccount(
     provider: string,
     modelId: string,
     excludeAccountIds?: ReadonlySet<string>,
   ): Promise<{ entry: ProviderAccountEntry; credential: StoredTokenCredential } | null> {
+    if (this.spread.primaryOnlyEnabled) {
+      return this.getPrimaryAccount(provider, modelId, excludeAccountIds)
+    }
     const candidates = this.readAccounts()
       .filter(a => a.provider === provider && a.enabled)
       .filter(a => (a.suspendedUntil ?? 0) <= Date.now())
@@ -959,9 +993,17 @@ export class AccountPool {
     // 注意 candidates 来自 readAccounts() 的 filter，而 filter 保持原数组
     // 顺序，故这里天然就是手动顺序，无需任何排序。
     //
+    // 「限流打散 · 多账号轮转」是**可选**开关（默认关）：打开后从轮转游标处
+    // 起步，把负载分摊到多个账号上；关闭时严格保持上面的「手动顺序优先」。
+    // 游标只决定**从谁开始**，失败仍沿候选顺序继续往后试 —— 与该开关关闭时
+    // 的失败回退语义一致，不会因为游标指向一个坏凭据就整单失败。
+    const turn = this.spread.rotationEnabled && candidates.length > 1
+      ? this.spread.reserveTurn(candidates.map(entry => entry.id), provider, modelId)
+      : undefined
+    const ordered = turn?.start ? [...candidates.slice(turn.start), ...candidates.slice(0, turn.start)] : candidates
     // 逐个尝试解析凭据，跳过占位/损坏条目（并记录原因，避免静默失败）
     const failures: string[] = []
-    for (const entry of candidates) {
+    for (const entry of ordered) {
       let resolved
       try {
         resolved = await this.ctx.credentials.resolve(credentialRef(entry.credentialRef))
@@ -980,6 +1022,7 @@ export class AccountPool {
             `[channel-pack] ${failures.length} 个 ${provider} 账号不可用，已跳过：${failures.join('; ')}`,
           )
         }
+        turn?.selected(entry.id)
         return { entry, credential }
       } catch (error) {
         failures.push(`${entry.id}: 凭据 JSON 损坏 (${String(error)})`)
@@ -992,6 +1035,79 @@ export class AccountPool {
       )
     }
     return null
+  }
+
+  /**
+   * 「仅用主账号」的唯一候选：手动顺序里第一个 `enabled` 账号。
+   *
+   * 只检查这一个账号；任何不可用条件都返回 `null`（并留下一条 warn），
+   * 刻意**不**复用 `getAvailableAccount` 的候选列表回退。备用账号仍可经
+   * {@link resolveCredentialForAccount} 用于手动测试 / 显式操作。
+   */
+  private async getPrimaryAccount(
+    provider: string,
+    modelId: string,
+    excludeAccountIds?: ReadonlySet<string>,
+  ): Promise<{ entry: ProviderAccountEntry; credential: StoredTokenCredential } | null> {
+    const primary = this.readAccounts().find(a => a.provider === provider && a.enabled)
+    if (primary === undefined) return null
+    const unavailable = (reason: string): null => {
+      this.ctx.logger?.warn?.(
+        `[channel-pack] 仅用主账号：${provider} 的主账号 ${primary.id} 不可用（${reason}）`,
+      )
+      return null
+    }
+    if (!((primary.suspendedUntil ?? 0) <= Date.now())) return unavailable('账号暂停中')
+    if (excludeAccountIds?.has(primary.id)) return unavailable('已被本次调用排除')
+    if (modelId.length > 0 && primary.modelRateLimits) {
+      const resetAt = primary.modelRateLimits[modelId]
+      if (!(resetAt === undefined || resetAt === 0 || Date.now() >= resetAt)) {
+        const until = Number.isFinite(resetAt) ? new Date(resetAt).toISOString() : String(resetAt)
+        return unavailable(`模型 ${modelId} 限流至 ${until}`)
+      }
+    }
+    let resolved
+    try {
+      resolved = await this.ctx.credentials.resolve(credentialRef(primary.credentialRef))
+    } catch (error) {
+      return unavailable(`读取凭据失败 (${String(error)})`)
+    }
+    if (!resolved) return unavailable('凭据未配置')
+    try {
+      const credential = JSON.parse(resolved.value) as StoredTokenCredential
+      return { entry: primary, credential }
+    } catch (error) {
+      return unavailable(`凭据 JSON 损坏 (${String(error)})`)
+    }
+  }
+
+  /**
+   * 读取「限流打散」三个可选开关的当前值。
+   *
+   * 默认三者都关（`false`）—— 这是新增行为，未显式打开时不能改变现有延迟
+   * 与选号顺序。文档缺键 / 损坏时已由 `sanitizeRateLimitSpread` 回落。
+   */
+  rateLimitSpread(): RateLimitSpreadConfig {
+    return this.spread.state()
+  }
+
+  /**
+   * 打开/关闭「限流打散」的任一开关并落盘。
+   *
+   * ⚠️ 只更新给出（`undefined` 以外）的字段：调用方可以只切一个开关而不
+   * 影响其它开关。落盘失败照常抛出（与其它开关一致），不会静默假成功。
+   */
+  async setRateLimitSpread(next: Partial<RateLimitSpreadConfig>): Promise<RateLimitSpreadConfig> {
+    // Serialize partial updates. Only publish settings once their write has
+    // succeeded; a rejected write must not poison subsequent edits.
+    const write = this.spreadWrite.then(async () => {
+      this.assertWritable()
+      const updated = sanitizeRateLimitSpread({ ...this.spread.state(), ...next })
+      await this.spreadStore.save(updated)
+      return this.spread.setConfig(updated)
+    })
+    this.spreadWrite = write.then(() => {}, () => {})
+    return write
   }
 
   /**
@@ -1039,6 +1155,7 @@ export class AccountPool {
     // ⚠️ 判据用 `>=`：相等时无需写盘（省一次 IO），语义上也无差别。
     // 现值非有限（旧数据损坏）时**允许**被新值修掉 —— 那正是写它的机会。
     if (Number.isFinite(current) && current! >= resetAtMs && (!accountSuspended || (accounts[idx]!.suspendedUntil ?? 0) >= resetAtMs)) {
+      noteCooldown(accountId, current!)
       this.ctx.logger?.info?.(
         `[channel-pack] updateModelRateLimit: 账号 ${accountId} 模型 ${modelId} 已有更长的限流标记 `
         + `(${new Date(current!).toISOString()} ≥ ${new Date(resetAtMs).toISOString()})，本次不覆盖`,
@@ -1051,6 +1168,7 @@ export class AccountPool {
     if (accountSuspended) entry.suspendedUntil = Math.max(entry.suspendedUntil ?? 0, resetAtMs)
     next[idx] = entry
     await this.writeAccounts(next)
+    noteCooldown(accountId, entry.modelRateLimits[modelId]!)
     this.ctx.logger?.info?.(
       `[channel-pack] 已记录限流: 账号 ${accountId} 模型 ${modelId} 重置于 ${new Date(resetAtMs).toISOString()}`,
     )

@@ -5,7 +5,10 @@ import { mkdir, readFile, writeFile, rename, link, unlink, realpath, rm } from '
 import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { gunzip, inflate, brotliDecompress } from 'node:zlib'
 import { restrictPermissions } from './open-external.js'
 import { loopbackFetch } from './loopback-fetch.js'
 import { hasEnginePayload, materializeEngine } from './engine-payload.js'
@@ -22,6 +25,7 @@ const MAX_ACTIVE = 128
 const MAX_HTML = 4 * 1024 * 1024
 const MAX_KEY_BODY = 64 * 1024
 const START_TIMEOUT = 45_000
+const STOP_TIMEOUT = 2500
 const hopHeaders = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -33,6 +37,39 @@ const credentialHeaders = new Set([
 
 function engineError(message, statusCode = 503) {
   return Object.assign(new Error(message), { statusCode })
+}
+
+// Both loopback transports ask for identity but receive raw bytes even when
+// the engine compresses them. Bound the decoded size as well as the wire size.
+const decoders = new Map([
+  ['gzip', promisify(gunzip)], ['deflate', promisify(inflate)], ['br', promisify(brotliDecompress)],
+])
+
+async function filterPolicyBody(pathname, raw, encoding) {
+  if (!raw.length) return raw
+  try {
+    for (const token of String(encoding || 'identity').toLowerCase().split(',').reverse()) {
+      if (token.trim() === 'identity') continue
+      const decode = decoders.get(token.trim())
+      if (!decode) return undefined
+      raw = await decode(raw, { maxOutputLength: MAX_HTML })
+    }
+    if (!raw.length) return raw
+    const value = JSON.parse(new TextDecoder().decode(raw))
+    return Buffer.from(JSON.stringify(filterEngineJSON(pathname, value)))
+  } catch { return undefined }
+}
+
+const POLICY_JSON_FAILURE = 'Engine response is not valid JSON'
+const policyFailureBody = () => Buffer.from(JSON.stringify({ error: POLICY_JSON_FAILURE }))
+
+async function waitForExit(exited) {
+  let timer
+  try {
+    return await Promise.race([exited.then(() => true), new Promise(resolve => { timer = setTimeout(resolve, STOP_TIMEOUT, false) })])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function localPath(value) {
@@ -493,22 +530,21 @@ function protectUpdate(method, pathname) {
   }
 }
 
-/** A request body as the policy reads it; anything unreadable decides nothing. */
+// Inspect the serialized JSON that will be forwarded. Keep bodyless actions valid.
 function parseBodyJSON(body) {
-  if (body == null) return {}
-  if (typeof body === 'object' && !Buffer.isBuffer(body) && !ArrayBuffer.isView(body)) return body
+  if (body == null || body === '' || body.byteLength === 0) return {}
   try {
-    const text = typeof body === 'string' ? body
-      : Buffer.isBuffer(body) ? body.toString('utf8') : new TextDecoder().decode(body)
-    const value = JSON.parse(text)
-    return value && typeof value === 'object' ? value : {}
-  } catch { return {} }
+    if (typeof body === 'string') return JSON.parse(body.replace(/^\uFEFF/, ''))
+    if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) return JSON.parse(new TextDecoder().decode(body))
+  } catch { /* Invalid JSON is refused by assertEngineMutation. */ }
+  return null
 }
 
 /**
  * Owns one private Magpie child. request() returns a Fetch Response; gateway()
  * is privileged adapter-only access. The caller admits trusted UI requests and
- * enforces its own origin policy before proxy(). close() is terminal.
+ * enforces its own origin policy before proxy(). pauseForUpgrade() pauses
+ * only the owned runtime, while close() disposes the whole engine and proxy.
  */
 export function createMagpieEngine({ dataDir, logger, binary } = {}) {
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) throw new TypeError('dataDir must be an absolute path')
@@ -524,6 +560,8 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
   let exited = null
   let starting = null
   let closing = null
+  let draining = null
+  let upgradePause = null
   let lock = null
   let closed = false
   let webURL = ''
@@ -533,7 +571,10 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
   const lifetime = new AbortController()
   let runController = null
   let recovering = Promise.resolve()
-  const active = new Set()
+  const active = new Map()
+  const cancelOwnedRequests = () => {
+    for (const [cancel, owned] of active) if (owned) cancel()
+  }
   const status = () => ({
     state, available: existsSync(executable) || (!binary && hasEnginePayload(fileURLToPath(new URL('../', import.meta.url)), entry)), version: metadata.version || null,
     revision: metadata.revision || null, error,
@@ -542,32 +583,47 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     // Only fixed messages: upstream stdout and stderr include credentials.
     try { logger?.info?.('Magpie engine started') } catch {}
   }
-  const assertOpen = () => {
-    if (closed || lifetime.signal.aborted) throw engineError('Engine is closed')
+  const assertOpen = (owned = false) => {
+    if (closed) throw engineError('Engine is closed')
+    if (owned && upgradePause) throw engineError('Engine is paused for upgrade')
   }
   const stopChild = async () => {
     const owned = child
     if (!owned) return
-    if (owned.exitCode === null && owned.signalCode === null) {
-      owned.kill()
-      let timer
-      await Promise.race([exited, new Promise(resolve => { timer = setTimeout(resolve, 2500) })])
-      clearTimeout(timer)
-      if (owned.exitCode === null && owned.signalCode === null) {
-        owned.kill('SIGKILL')
-        await exited
-      }
-    } else await exited
-    if (child === owned) child = null
+    const exit = exited
+    const alive = () => owned.exitCode === null && owned.signalCode === null
+    if (alive()) owned.kill('SIGTERM')
+    if (!await waitForExit(exit)) {
+      if (alive()) owned.kill('SIGKILL')
+      if (!await waitForExit(exit)) throw engineError('Magpie engine did not exit after SIGKILL')
+    }
+    child = exited = null
   }
-  const releaseLock = async () => {
-    if (!lock) return
-    await closeLease(lock)
-    lock = null
+  const stopRun = async () => {
+    await stopChild()
+    if (lock) {
+      await closeLease(lock)
+      lock = null
+    }
+    runController = null
+    cookie = gatewayKey = gatewayURL = webURL = ''
+  }
+  const drain = () => {
+    if (draining) return draining
+    runController?.abort()
+    draining = (async () => {
+      await starting?.catch(() => {})
+      await recovering
+      await stopRun()
+    })().finally(() => { draining = null })
+    return draining
   }
   const boot = async () => {
     await recovering
-    assertOpen()
+    assertOpen(true)
+    // A timed-out stop retains the child and lease until its exit is confirmed.
+    if (child || lock) await stopRun()
+    assertOpen(true)
     if (!binary && !existsSync(executable) && entry?.compressed) {
       try {
         executable = await materializeEngine({ pkgDir: fileURLToPath(new URL('../', import.meta.url)), dataDir, entry })
@@ -578,7 +634,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         // a sentence that names no cause and no next step.
         throw engineError(`Magpie engine binary could not be restored from its shipped shards for ${target}: ${String(cause?.message ?? cause)}. Reinstall the plugin (the engine ships as src/engine-parts/*.part inside the package), or rebuild it with \`node scripts/build-magpie-engine.mjs\` in a source checkout.`)
       }
-      assertOpen()
+      assertOpen(true)
     }
     if (!existsSync(executable)) {
       const why = binary
@@ -599,11 +655,12 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
       if (digest.digest('hex') !== entry.sha256) throw engineError('Magpie engine binary checksum mismatch')
     }
     await mkdir(home, { recursive: true, mode: 0o700 })
-    assertOpen()
+    assertOpen(true)
     lock = await ownerLease(home)
     const controller = new AbortController()
     runController = controller
     try {
+      assertOpen(true)
       const dirs = Object.fromEntries(['config', 'cache', 'data', 'state'].map(name => [name, path.join(home, name)]))
       for (const dir of [...Object.values(dirs), path.join(dirs.config, 'magpie')]) {
         await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -695,15 +752,18 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         MAGPIE_ADDR: `127.0.0.1:${gatewayPort}`, MAGPIE_WEB_KEY: webKey,
         MAGPIE_NO_SHORTCUT: '1',
       })
-      assertOpen()
+      assertOpen(true)
       child = spawn(executable, ['web', '--addr', `127.0.0.1:${webPort}`, '--no-open'], {
         cwd: home, env, stdio: 'ignore', shell: false, windowsHide: true,
       })
       const owned = child
       let spawnFailed = false
       exited = new Promise(resolve => {
-        child.once('error', () => { spawnFailed = true; resolve() })
-        child.once('exit', resolve)
+        owned.on('error', () => {
+          // A signal delivery error must not be mistaken for an exited child.
+          if (owned.pid === undefined) { spawnFailed = true; resolve() }
+        })
+        owned.once('exit', resolve)
       })
       exited.then(() => {
         if (child !== owned) return
@@ -711,19 +771,14 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         if (!closed && state === 'ready') {
           state = 'error'
           error = 'Magpie engine exited'
-          for (const cancel of active) cancel()
+          cancelOwnedRequests()
           // start() waits for this run's cleanup before acquiring a new lease.
-          recovering = (async () => {
-            await stopChild()
-            await releaseLock()
-            cookie = gatewayKey = gatewayURL = webURL = ''
-            if (runController === controller) runController = null
-          })().catch(() => { error = 'Magpie engine cleanup failed' })
+          recovering = stopRun().catch(() => { error = 'Magpie engine cleanup failed' })
         }
       })
       const deadline = Date.now() + START_TIMEOUT
       while (Date.now() < deadline) {
-        assertOpen()
+        assertOpen(true)
         if (spawnFailed || child.exitCode !== null || child.signalCode !== null) throw engineError('Magpie engine failed to start')
         try {
           // /api is not a route upstream; use its authenticated JSON /api/settings
@@ -734,7 +789,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
           })
           const body = await response.json()
           if (response.ok && body && typeof body === 'object' && !Array.isArray(body)) {
-            assertOpen()
+            assertOpen(true)
             if (controller.signal.aborted || spawnFailed || owned.exitCode !== null || owned.signalCode !== null) {
               throw engineError('Magpie engine failed to start')
             }
@@ -743,30 +798,26 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
             return status()
           }
         } catch {}
-        await new Promise(resolve => {
-          const timer = setTimeout(done, 100)
-          function done() { clearTimeout(timer); lifetime.signal.removeEventListener('abort', done); resolve() }
-          lifetime.signal.addEventListener('abort', done, { once: true })
-        })
+        await delay(100, undefined, { signal: controller.signal })
       }
       throw engineError('Magpie engine readiness timed out')
     } catch (failure) {
       controller.abort()
-      await stopChild()
-      await releaseLock()
-      if (runController === controller) runController = null
+      await stopRun()
       throw failure
     }
   }
   const start = () => {
-    if (closed) return Promise.reject(engineError('Engine is closed'))
+    try { assertOpen(true) } catch (failure) { return Promise.reject(failure) }
     if (state === 'ready') return Promise.resolve(status())
     if (starting) return starting
     state = 'starting'
     error = null
     starting = boot().catch(failure => {
-      if (!closed) { state = 'error'; error = failure.statusCode ? failure.message : 'Magpie engine could not start' }
-      throw engineError(error || 'Engine is closed')
+      assertOpen(true)
+      state = 'error'
+      error = failure.statusCode ? failure.message : 'Magpie engine could not start'
+      throw engineError(error)
     }).finally(() => { starting = null })
     return starting
   }
@@ -780,7 +831,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     }
     if (forbiddenFrame(options.headers || {}, pathname)) throw engineError('Framed engine API access is forbidden', 403)
     await start()
-    assertOpen()
+    assertOpen(true)
     if (active.size >= MAX_ACTIVE) throw engineError('Engine request limit reached', 503)
     const controller = new AbortController()
     const signal = AbortSignal.any([
@@ -789,7 +840,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     ])
     const finish = () => { active.delete(cancel); signal.removeEventListener('abort', finish) }
     const cancel = () => { controller.abort(); finish() }
-    active.add(cancel)
+    active.set(cancel, true)
     signal.addEventListener('abort', finish, { once: true })
     try {
       const headers = safeHeaders(options.headers)
@@ -825,9 +876,14 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
       }
       if (response.ok && policyResponse(pathname) && /json/i.test(response.headers.get('content-type') || '')) {
         const raw = await readBounded(response.body, MAX_HTML, signal)
-        let value
-        try { value = JSON.parse(raw.toString('utf8')) } catch { finish(); return new Response(raw, { status: response.status, headers: response.headers }) }
-        const filtered = Buffer.from(JSON.stringify(filterEngineJSON(pathname, value)))
+        const filtered = await filterPolicyBody(pathname, raw, response.headers.get('content-encoding'))
+        if (filtered === undefined) {
+          finish()
+          return new Response(policyFailureBody(), {
+            status: 502, statusText: 'Bad Gateway',
+            headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+          })
+        }
         const headers = new Headers(response.headers)
         for (const key of ['content-length', 'content-encoding', 'etag']) headers.delete(key)
         finish()
@@ -839,7 +895,14 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
           try {
             const next = await reader.read()
             if (next.done) { stream.close(); finish() } else stream.enqueue(next.value)
-          } catch { stream.error(engineError('Engine response interrupted')); finish() }
+          } catch (error) {
+            // An abort is a cancellation, not an engine failure. `loopbackFetch`
+            // already errors its reader with `signal.reason` (an AbortError for
+            // a caller abort, the owner's own error for a shutdown); reuse that
+            // reason so callers can tell the two apart and retry only faults.
+            stream.error(signal.aborted ? signal.reason ?? error : engineError('Engine response interrupted'))
+            finish()
+          }
         },
         async cancel() { cancel(); await reader.cancel().catch(() => {}); finish() },
       })
@@ -861,6 +924,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     }
   }
   const proxy = async (req, res, subpath = '/', options = {}) => {
+    const owned = !options.connection
     let destination
     let pathname
     let prefix
@@ -882,33 +946,35 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
       if (options.connection) {
         const connection = options.connection, target = new URL(connection.origin)
         if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1' || !target.port || target.username || target.password || target.pathname !== '/' || target.search || target.hash || typeof connection.headersFor !== 'function') throw engineError('Invalid workbench connection', 503)
-        privateHeaders = connection.headersFor({ method: req.method, path: destination })
         proxyOrigin = target.origin
       } else {
         await start()
         proxyOrigin = webURL
         privateHeaders = { cookie }
       }
-      assertOpen()
+      assertOpen(owned)
       if (req.aborted || res.destroyed) return
       if (active.size >= MAX_ACTIVE) throw engineError('Engine request limit reached')
-      if (callerKeysMutation(req.method, pathname) || policyMutation(req.method, pathname)) {
+      const settingsWrite = options.connection && req.method === 'POST' && /^\/api\/settings\/?$/i.test(pathname)
+      if (callerKeysMutation(req.method, pathname) || policyMutation(req.method, pathname) || settingsWrite) {
         const controller = new AbortController()
         const cancel = () => controller.abort()
-        active.add(cancel)
+        active.set(cancel, owned)
         try {
           forwardedBody = await readRequestBody(req, MAX_KEY_BODY, AbortSignal.any([
-            lifetime.signal, ...(runController ? [runController.signal] : []), ...(options.signal ? [options.signal] : []), controller.signal,
+            lifetime.signal, ...(owned && runController ? [runController.signal] : []), ...(options.signal ? [options.signal] : []), controller.signal,
           ]))
           if (callerKeysMutation(req.method, pathname)) protectInternalKey(forwardedBody)
           else assertEngineMutation(req.method, pathname, parseBodyJSON(forwardedBody))
         } finally { active.delete(cancel) }
-        assertOpen()
+        assertOpen(owned)
       }
+      if (options.connection) privateHeaders = options.connection.headersFor({ method: req.method, path: destination, body: forwardedBody })
     } catch (failure) {
       if (!res.headersSent && !res.destroyed) {
-        res.writeHead(failure.statusCode || 503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
-        res.end(failure.statusCode ? failure.message : 'Engine proxy failed', () => {
+        const requestDenied = failure.code === 'MAGPIE_LAUNCHER_REQUEST_DENIED'
+        res.writeHead(requestDenied ? 409 : failure.statusCode || 503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(requestDenied ? 'MAGPIE_LAUNCHER_REQUEST_DENIED' : failure.statusCode ? failure.message : 'Engine proxy failed', () => {
           if (failure.statusCode === 413 || failure.statusCode === 408) req.destroy()
         })
       }
@@ -939,7 +1005,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         resolve()
       }
       const cancel = () => { upstream.destroy(); incoming?.destroy(); if (!res.destroyed) res.destroy(); finish() }
-      active.add(cancel)
+      active.set(cancel, owned)
       req.once('aborted', cancel)
       req.once('error', cancel)
       res.once('close', cancel)
@@ -995,9 +1061,17 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
             let body
             if (keys) body = publicKeyListing(raw)
             else if (policy) {
-              let value
-              try { value = JSON.parse(raw.toString('utf8')) } catch { value = undefined }
-              body = value === undefined ? raw : Buffer.from(JSON.stringify(filterEngineJSON(pathname, value)))
+              body = await filterPolicyBody(pathname, raw, outgoing['content-encoding'])
+              if (body === undefined) {
+                const failure = policyFailureBody()
+                for (const key of Object.keys(outgoing)) delete outgoing[key]
+                outgoing['content-type'] = 'application/json; charset=utf-8'
+                outgoing['cache-control'] = 'no-store'
+                outgoing['content-length'] = String(failure.length)
+                res.writeHead(502, outgoing)
+                res.end(failure, finish)
+                return
+              }
             } else body = Buffer.from(rewriteHTML(raw.toString('utf8'), pathname, prefix, mount))
             for (const key of ['content-length', 'content-encoding', 'etag', 'last-modified', 'accept-ranges', 'content-range']) delete outgoing[key]
             outgoing['content-length'] = body.length
@@ -1020,29 +1094,52 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
       else req.pipe(upstream)
     })
   }
+  const pauseForUpgrade = async () => {
+    assertOpen(true)
+    const wasRunning = state === 'ready' || starting !== null
+    const resume = async ({ restart = true } = {}) => {
+      if (upgradePause !== resume) return
+      upgradePause = null
+      if (wasRunning && restart && !closed) return start()
+    }
+    upgradePause = resume
+    if (wasRunning || child || lock) state = 'stopping'
+    cancelOwnedRequests()
+    try {
+      await drain()
+      assertOpen()
+      if (state === 'stopping') {
+        state = 'stopped'
+        error = null
+      }
+      return resume
+    } catch (failure) {
+      upgradePause = null
+      if (!closed) {
+        state = 'error'
+        error = failure.statusCode ? failure.message : 'Magpie engine could not stop'
+      }
+      throw failure
+    }
+  }
   const close = () => {
     if (closing) return closing
     closed = true
     state = 'closing'
     lifetime.abort()
-    runController?.abort()
-    for (const cancel of active) cancel()
-    closing = (async () => {
-      if (starting) await starting.catch(() => {})
-      await recovering
-      await stopChild()
-      await releaseLock()
-      cookie = gatewayKey = gatewayURL = webURL = ''
+    for (const cancel of active.keys()) cancel()
+    closing = drain().then(() => {
       state = 'closed'
       return status()
-    })()
+    })
+    closing.catch(() => { closing = null })
     return closing
   }
   const gateway = () => {
     if (state !== 'ready' || closed) throw engineError('Magpie engine is not running')
     return { url: gatewayURL, key: gatewayKey }
   }
-  return { start, status, close, request, proxy, gateway }
+  return { start, status, pauseForUpgrade, close, request, proxy, gateway }
 }
 
 /**

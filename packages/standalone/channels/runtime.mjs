@@ -1,3 +1,4 @@
+import { recordAccountHealth } from '../../../src/health-stats.js'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { foldForwardOutcome } from '../../../src/core/completion.js'
@@ -55,6 +56,10 @@ export async function createChannelRuntime({ dataDir, logger = console, stats, o
     finishClose?.()
   })
   worker.on('message', message => {
+    if (message.type === 'health') {
+      try { if (!closed) recordAccountHealth(stats, message.sample) } catch { /* telemetry only */ }
+      return
+    }
     if (message.type === 'ready') { providers = message.providers; readyResolve(); return }
     if (message.type === 'log') { logger[message.level]?.(message.message); return }
     if (message.type === 'closed') { finishClose?.(); return }
@@ -71,6 +76,8 @@ export async function createChannelRuntime({ dataDir, logger = console, stats, o
       try { entry.onChunk?.(message.chunk) } catch (error) { entry.reject(error); worker.postMessage({ type: 'cancel', id: message.id }) }
     } else if (message.type === 'error') entry.reject(Object.assign(new Error(message.message), {
       statusCode: message.statusCode, ...typeof message.code === 'string' ? { code: message.code } : {},
+      ...Number.isFinite(message.providerRetryAfterMs) && message.providerRetryAfterMs > 0
+        ? { providerRetryAfterMs: message.providerRetryAfterMs } : {},
     }))
     else entry.resolve(message.value)
   })

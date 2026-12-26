@@ -4,7 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 
 const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-  .replace('exports.__test = {', 'exports.__test = { OptionalWorkbenchPanel, useAsync,')
+  .replace('exports.__test = {', 'exports.__test = { api, OptionalWorkbenchPanel, useAsync,')
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const nodes = tree => Array.isArray(tree) ? tree.flatMap(nodes)
   : tree && typeof tree === 'object' ? [tree, ...nodes(tree.children)] : []
@@ -16,8 +16,12 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
+const abortAwareFetch = (_url, init) => new Promise((_resolve, reject) => {
+  if (init.signal.aborted) reject(init.signal.reason)
+  else init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+})
 
-function mount(fetch = () => { throw new Error('unexpected fetch') }) {
+function mount(fetch = () => { throw new Error('unexpected fetch') }, globals = {}) {
   const cells = [], effects = [], cleanups = new Map(), setups = new Map()
   let cursor = 0, record, mounted = true, writesAfterUnmount = 0, storageWrites = 0
   const changed = (old, deps) => !old || !deps || deps.length !== old.deps.length
@@ -62,6 +66,7 @@ function mount(fetch = () => { throw new Error('unexpected fetch') }) {
   vm.runInNewContext(source, {
     window, document, navigator: { language: 'en' }, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, fetch,
     MutationObserver: class { observe() {} disconnect() {} },
+    ...globals,
   }, { filename: 'client.js', timeout: 3000 })
   const exposed = record.factory(name => name === 'react-dom'
     ? { createPortal: (children, host) => ({ type: 'portal', children, host }) } : react).__test
@@ -172,6 +177,126 @@ test('synchronous loader errors use the same error state', async () => {
   app.unmount()
 })
 
+test('api timeout aborts with a TimeoutError reason in vm and DOMException hosts', async () => {
+  for (const globals of [{}, { DOMException }]) {
+    const app = mount(abortAwareFetch, globals)
+    try {
+      await assert.rejects(app.api('/slow', { timeout: 5 }), error => {
+        assert.equal(error?.name, 'TimeoutError')
+        assert.equal(error?.message, 'Request timed out')
+        assert.ok(!/signal is aborted without reason/i.test(String(error?.message ?? '')))
+        return true
+      })
+    } finally { app.unmount() }
+  }
+})
+
+test('api timeout stays a TimeoutError when fetch ignores the abort reason', async () => {
+  const fetch = (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(new DOMException('signal is aborted without reason', 'AbortError')), { once: true })
+  })
+  const app = mount(fetch)
+  try {
+    await assert.rejects(app.api('/slow', { timeout: 5 }), error => {
+      assert.equal(error?.name, 'TimeoutError')
+      assert.equal(error?.message, 'Request timed out')
+      return true
+    })
+  } finally { app.unmount() }
+})
+
+test('useAsync surfaces the timeout reason instead of a bare abort message', async () => {
+  const app = mount(abortAwareFetch)
+  try {
+    const render = () => app.render(() => app.useAsync(() => app.api('/slow', { timeout: 5 }), []))
+    render(); app.commit()
+    let state = render()
+    for (let attempt = 0; attempt < 20 && state.status === 'loading'; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      state = render()
+    }
+    assert.equal(state.status, 'error')
+    assert.equal(state.error, 'Request timed out')
+    assert.ok(!state.error.includes('signal is aborted without reason'))
+  } finally { app.unmount() }
+})
+
+test('external abort forwards its reason including pre-aborted signals', async () => {
+  let seen
+  const app = mount((_url, init) => {
+    seen = init.signal
+    return abortAwareFetch(_url, init)
+  })
+  try {
+    const reason = new Error('caller cancelled')
+    const external = new AbortController()
+    const pending = app.api('/slow', { signal: external.signal, timeout: 5000 })
+    external.abort(reason)
+    await assert.rejects(pending, error => error === reason)
+    assert.equal(seen.reason, reason)
+    const pre = new AbortController()
+    const preReason = new Error('already cancelled')
+    pre.abort(preReason)
+    await assert.rejects(app.api('/slow', { signal: pre.signal, timeout: 5000 }), error => error === preReason)
+  } finally { app.unmount() }
+})
+
+test('external abort without a reason uses a clear AbortError fallback and cleans up listeners', async () => {
+  const listeners = new Set()
+  const signal = {
+    aborted: false,
+    reason: undefined,
+    addEventListener: (_type, listener) => listeners.add(listener),
+    removeEventListener: (_type, listener) => listeners.delete(listener),
+  }
+  const app = mount(abortAwareFetch)
+  try {
+    const pending = app.api('/slow', { signal, timeout: 5000 })
+    assert.equal(listeners.size, 1)
+    signal.aborted = true
+    for (const listener of [...listeners]) listener()
+    await assert.rejects(pending, error => {
+      assert.equal(error?.name, 'AbortError')
+      assert.equal(error?.message, 'Aborted')
+      assert.ok(!/signal is aborted without reason/i.test(String(error?.message ?? '')))
+      return true
+    })
+    assert.equal(listeners.size, 0)
+  } finally { app.unmount() }
+})
+
+test('normal API errors keep server messages and metadata', async () => {
+  const app = mount(async () => ({
+    ok: false,
+    status: 503,
+    text: async () => JSON.stringify({ error: 'backend busy', code: 'BUSY', detail: 'Retry' }),
+  }))
+  try {
+    await assert.rejects(app.api('/fail'), error => {
+      assert.equal(error?.message, 'backend busy')
+      assert.equal(error?.status, 503)
+      assert.equal(error?.code, 'BUSY')
+      assert.equal(error?.detail, 'Retry')
+      return true
+    })
+  } finally { app.unmount() }
+})
+
+test('api success returns payload and removes external abort listener', async () => {
+  const listeners = new Set()
+  const signal = {
+    aborted: false,
+    reason: undefined,
+    addEventListener: (_type, listener) => listeners.add(listener),
+    removeEventListener: (_type, listener) => listeners.delete(listener),
+  }
+  const app = mount(async () => ({ ok: true, status: 200, text: async () => '{"ok":true}' }))
+  try {
+    assert.equal((await app.api('/ok', { signal, timeout: 5000 })).ok, true)
+    assert.equal(listeners.size, 0)
+  } finally { app.unmount() }
+})
+
 function workspaceFixture() {
   const requests = [], app = mount()
   const request = (path, input) => { const next = deferred(); requests.push({ ...next, path, input }); return next.promise }
@@ -214,6 +339,63 @@ test('workbench refresh errors retranslate and preserve raw HTTP diagnostics', a
     }
   } finally { app.unmount() }
 })
+
+for (const [code, key] of [
+  ['MAGPIE_SIGNATURE_INVALID', 'engine.signatureInvalid'],
+  ['MAGPIE_SIGNATURE_TRUST_MISSING', 'engine.trustMissing'],
+  ['MAGPIE_POSIX_TOOLS_UNAVAILABLE', 'engine.posixToolsUnavailable'],
+  ['MAGPIE_POSIX_PORT_OWNERSHIP', 'engine.posixPortOwnership'],
+  ['MAGPIE_POSIX_PROFILE_UNSAFE', 'engine.posixProfileUnsafe'],
+  ['MAGPIE_LAUNCHER_DIGEST_MISMATCH', 'engine.launcherDigestMismatch'],
+  ['MAGPIE_STOP_UNCONFIRMED', 'engine.stopUnconfirmed'],
+]) test(`workbench shows localized guidance for ${code}`, async () => {
+  const { app, requests, render } = workspaceFixture()
+  try {
+    const bytesReady = code === 'MAGPIE_SIGNATURE_TRUST_MISSING'
+    requests[0].resolve({
+      status: { state: 'installed', ready: false },
+      readiness: { state: bytesReady ? 'READY_BYTES_ONLY' : 'NOT_READY', bytesReady, reason: code },
+      versions: [{ id: 'fixture', version: 'v1.2.3', bytesReady, ...(bytesReady
+        ? { signature: { state: 'NOT_READY', reason: code } } : { error: code }) }],
+    })
+    await tick()
+    const tree = render('en'); app.commit()
+    nodes(tree).find(node => node.children.includes(app.DICT.en['engine.check'])).props.onClick()
+    assert.equal(requests[1].path, '/engine/optional/check')
+    requests[1].reject(new Error(code)); await tick()
+    for (const language of ['zh', 'en', 'ru']) {
+      const tree = render(language); app.commit()
+      const message = app.DICT[language][key]
+      assert.ok(message, `${language} copy must exist for ${key}`)
+      assert.equal(text(alert(tree)), message)
+      assert.deepEqual(nodes(tree).filter(node => node.props.className?.includes('ofm_optionalreason')).map(text), [message, message])
+      assert.ok(!text(tree).includes(code))
+    }
+  } finally { app.unmount() }
+})
+
+test('workbench blocks restart while stop is unconfirmed and exposes Retry stopping', async () => {
+  const { app, requests, render } = workspaceFixture()
+  try {
+    const installed = {
+      status: { state: 'installed', ready: false, enabled: false, active: 'fixture' },
+      readiness: { state: 'READY_BYTES_ONLY', bytesReady: true, processRunnable: true, reason: 'MAGPIE_DISABLED' },
+      versions: [{ id: 'fixture', version: 'v1.2.3', bytesReady: true, signature: { state: 'VERIFIED' } }],
+    }
+    requests[0].resolve({ ...installed, status: { ...installed.status, state: 'error', error: 'MAGPIE_STOP_UNCONFIRMED' } })
+    await tick()
+    const tree = render('en'); app.commit()
+    const button = key => nodes(tree).find(node => node.children.includes(app.DICT.en[key]))
+    assert.equal(button('engine.enable').props.disabled, true)
+    assert.equal(button('engine.retryStop').props.disabled, false)
+    button('engine.retryStop').props.onClick()
+    assert.equal(requests[1].path, '/engine/optional/disable')
+    requests[1].resolve(installed)
+    await tick()
+    assert.equal(nodes(render('en')).find(node => node.children.includes(app.DICT.en['engine.enable'])).props.disabled, false)
+  } finally { app.unmount() }
+})
+
 test('workbench status retry clears error and restores the ready frame', async () => {
   const { app, requests, render } = workspaceFixture()
   try {

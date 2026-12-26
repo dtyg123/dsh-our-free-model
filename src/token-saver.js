@@ -66,7 +66,38 @@ var READ_NUMBERED_MIN_HIT_RATIO = 0.7;
 var FILE_BOUNDARY = "diff --git";
 var HUNK_BOUNDARY = "@@";
 var TRUNCATION_NOTE = "[diff truncated by OFM; disable tool-output compression and request the diff again]";
-var PATH_MARKER = " b/";
+var UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function unquotePath(path) {
+  return path.replace(/(?:\\[0-3][0-7]{2})+|\\./g, (escape) => {
+    if (escape.length === 2) return escape === '\\"' || escape === "\\\\" ? escape[1] : escape;
+    const bytes = Uint8Array.from(escape.split("\\").slice(1), (octal) => Number.parseInt(octal, 8));
+    try {
+      const text = UTF8.decode(bytes);
+      return /[\x00-\x1f\x7f]/.test(text) ? escape : text;
+    } catch {
+      return escape;
+    }
+  });
+}
+function pathOfHeader(row) {
+  const paths = row.slice(FILE_BOUNDARY.length + 1).replace(/\r$/, "");
+  const quoted = paths.indexOf(' "b/');
+  if (quoted >= 0 && paths.endsWith('"')) return unquotePath(paths.slice(quoted + 4, -1));
+  const source = /^"(?:[^"\\]|\\.)*"/.exec(paths);
+  const marker = paths.indexOf(" b/", source?.[0].length ?? 0);
+  if (source) return marker < 0 ? null : paths.slice(marker + 3);
+  const markers = [...paths.matchAll(/ b\//g)].map((match) => match.index);
+  if (markers.length > 1) {
+    const matches = markers.filter((index) => paths.slice(2, index) === paths.slice(index + 3));
+    return matches.length === 1 ? paths.slice(matches[0] + 3) : null;
+  }
+  if (marker >= 0 && paths.indexOf(" b/", marker + 3) >= 0) {
+    const middle = (paths.length - 1) / 2;
+    if (!paths.startsWith(" b/", middle) || paths.slice(2, middle) !== paths.slice(middle + 3)) return null;
+    return paths.slice(middle + 3);
+  }
+  return marker < 0 ? "unknown" : paths.slice(marker + 3);
+}
 function gitDiff(input, maxLines = 500) {
   const output = [];
   let file = "";
@@ -74,7 +105,7 @@ function gitDiff(input, maxLines = 500) {
   let removed = 0;
   let shown = 0;
   let omitted = 0;
-  let inHunk = false;
+  let remaining = null;
   let truncated = false;
   const flushOmitted = () => {
     if (omitted === 0) return;
@@ -93,24 +124,30 @@ function gitDiff(input, maxLines = 500) {
     if (row.startsWith(FILE_BOUNDARY) || row.startsWith(HUNK_BOUNDARY)) {
       flushOmitted();
       shown = 0;
-      inHunk = row.startsWith(HUNK_BOUNDARY);
-      if (inHunk) {
+      if (row.startsWith(HUNK_BOUNDARY)) {
+        const range = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(row);
+        remaining = range ? Number(range[1] ?? 1) + Number(range[2] ?? 1) : Infinity;
         output.push(`  ${row}`);
       } else {
+        remaining = null;
         flushCounts();
-        const marker = row.indexOf(PATH_MARKER);
-        file = marker < 0 ? "unknown" : row.slice(marker + PATH_MARKER.length);
+        file = pathOfHeader(row);
+        if (file === null) return input;
+        if (file === null) return input;
         output.push(`
 ${file}`);
         added = 0;
         removed = 0;
       }
-    } else if (inHunk) {
-      const isAddition = row[0] === "+" && !row.startsWith("+++");
-      const isDeletion = row[0] === "-" && !row.startsWith("---");
-      if (isAddition) added += 1;
-      if (isDeletion) removed += 1;
+    } else if (remaining !== null) {
+      if (remaining <= 0 && row.startsWith("--- ")) return input;
+      const isAddition = row[0] === "+";
+      const isDeletion = row[0] === "-";
+      if (row[0] === " ") remaining -= 2;
       if (isAddition || isDeletion) {
+        remaining -= 1;
+        if (isAddition) added += 1;
+        else removed += 1;
         if (shown < GIT_DIFF_HUNK_MAX_LINES) {
           output.push(`  ${row}`);
           shown += 1;
@@ -143,9 +180,12 @@ gitDiff.filterName = "git-diff";
  * markers are a wire format a model has been trained to read; see
  * LICENSE.
  */
-var PORCELAIN_ROW = /^[ MADRCU?!][ MADRCU?!] /;
-var LONG_FORM_ROW = /^\s*(modified|new file|deleted|renamed|both modified):\s+(.+)$/;
-var STAGED_LETTERS = "MADRC";
+var PORCELAIN_ROW = /^(?!  )[ MADRCTU?!][ MADRCTU?!] /;
+var LONG_FORM_ROW = /^\s*(modified|new file|deleted|renamed|copied|typechange):\s+(.+)$/;
+var LONG_FORM_CONFLICT = /^\s*(?:both (?:added|deleted|modified)|(?:added|deleted) by (?:us|them)):\s+\S/;
+var LONG_FORM_HEADING = /^(Changes to be committed|Changes not staged for commit|Untracked files|Unmerged paths|Ignored files):$/;
+var STAGED_LETTERS = "MADRCT";
+var UNMERGED_PAIRS = /* @__PURE__ */ new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 var STAGED = 0;
 var MODIFIED = 1;
 var UNTRACKED = 2;
@@ -158,48 +198,47 @@ function gitStatus(input) {
   if (!input.includes("\n") && !input.trim()) return "Clean working tree";
   const counts = [0, 0, 0];
   const samples = [[], [], []];
+  const record = (category, path) => {
+    counts[category] += 1;
+    if (samples[category].length < SECTIONS[category].limit) samples[category].push(path);
+  };
   let branch = "";
   let conflicts = 0;
+  let section = "";
   let offset = 0;
   for (; ; ) {
     const newline = input.indexOf("\n", offset);
     const end = newline < 0 ? input.length : newline;
-    const row = input.slice(offset, end);
+    const row = input.slice(offset, end).replace(/\r$/, "");
     const heading = /^On branch (\S+)/.exec(row);
+    const sectionHeading = LONG_FORM_HEADING.exec(row);
     if (heading) {
       branch = heading[1];
     } else if (row.startsWith("##")) {
       branch = row.slice(2).trimStart();
+    } else if (sectionHeading) {
+      section = sectionHeading[1];
+    } else if (row === "") {
+      section = "";
+    } else if (section === "Untracked files") {
+      if (/^[\t ]+\S/.test(row) && !/^ +\(use /.test(row)) record(UNTRACKED, row.trim());
     } else if (PORCELAIN_ROW.test(row)) {
       const path = row.slice(3);
       if (row.startsWith("??")) {
-        counts[UNTRACKED] += 1;
-        if (samples[UNTRACKED].length < SECTIONS[UNTRACKED].limit) samples[UNTRACKED].push(path);
+        record(UNTRACKED, path);
+      } else if (UNMERGED_PAIRS.has(row.slice(0, 2))) {
+        conflicts += 1;
       } else {
-        if (STAGED_LETTERS.includes(row[0])) {
-          counts[STAGED] += 1;
-          if (samples[STAGED].length < SECTIONS[STAGED].limit) samples[STAGED].push(path);
-        } else if (row[0] === "U") {
-          conflicts += 1;
-        }
-        if (row[1] === "M" || row[1] === "D") {
-          counts[MODIFIED] += 1;
-          if (samples[MODIFIED].length < SECTIONS[MODIFIED].limit) samples[MODIFIED].push(path);
-        }
+        if (STAGED_LETTERS.includes(row[0])) record(STAGED, path);
+        if (row[1] === "A" || row[1] === "M" || row[1] === "D" || row[1] === "T") record(MODIFIED, path);
       }
-    } else {
+    } else if (section !== "Ignored files") {
       const detail = LONG_FORM_ROW.exec(row);
-      if (detail) {
-        const path = detail[2].trim();
-        if (detail[1] === "both modified") {
-          conflicts += 1;
-        } else if (detail[1] === "modified" || detail[1] === "deleted") {
-          counts[MODIFIED] += 1;
-          if (samples[MODIFIED].length < SECTIONS[MODIFIED].limit) samples[MODIFIED].push(path);
-        } else {
-          counts[STAGED] += 1;
-          if (samples[STAGED].length < SECTIONS[STAGED].limit) samples[STAGED].push(path);
-        }
+      if (LONG_FORM_CONFLICT.test(row)) {
+        conflicts += 1;
+      } else if (detail) {
+        const staged = section === "Changes to be committed" || !section && ["new file", "renamed", "copied"].includes(detail[1]);
+        record(staged ? STAGED : MODIFIED, detail[2].trim());
       }
     }
     if (newline < 0) break;
@@ -225,10 +264,10 @@ gitStatus.filterName = "git-status";
  * markers are a wire format a model has been trained to read; see
  * LICENSE.
  */
-var COMMIT_LINE = /^(?:commit [0-9a-f]{7,40}$|[*|/\\ ]+commit [0-9a-f]{7,40})/i;
+var COMMIT_LINE = /^(?:[|/\\ ]*\*[*|/\\ ]*)?commit [0-9a-f]{7,40}(?: \([^\r\n]*\))?$/im;
 var HEADER_LINE = /^[*|/\\ ]*(?:Author|Date):/i;
 var INDENTED_LINE = /^[*|/\\ ]*    \S/;
-var DIFFSTAT_LINE = /^\d+ file\w* changed/;
+var DIFFSTAT_LINE = /^[*|/\\ ]*\d+ files? changed/;
 var GRAPH_ONLY = /^[*|/\\ ]+$/;
 var GRAPH_SUBJECT = /^[*|/\\ ]+([0-9a-f]{7,40}\s+.+)/i;
 function gitLog(text, maxLines = GIT_LOG_MAX_LINES) {
@@ -245,7 +284,7 @@ function gitLog(text, maxLines = GIT_LOG_MAX_LINES) {
     const row = input.slice(offset, end).trimEnd();
     const trimmed = row.trim();
     let selected;
-    if (COMMIT_LINE.test(trimmed)) {
+    if (COMMIT_LINE.test(row)) {
       inCommit = true;
       subjectSeen = false;
       selected = row;
@@ -286,13 +325,13 @@ gitLog.filterName = "git-log";
  * markers are a wire format a model has been trained to read; see
  * LICENSE.
  */
-var SUMMARY_ROW = /^(?:(?:added|removed|changed|audited|installed)\s+\d+\s+package|Finished\s+|BUILD SUCCESS|\d+\s+(?:vulnerabilities|packages?|warnings?|errors?)|Successfully (?:installed|built)|To address .* issues|Run `npm (?:audit|fund)`)|packages are looking for funding/i;
+var SUMMARY_ROW = /^(?:(?:added|removed|changed|audited|installed)\s+\d+\s+package|Finished\s+|BUILD SUCCESS|(?:found\s+)?\d+\s+(?:vulnerabilities|packages?|warnings?|errors?)|Successfully (?:installed|built)|To address .* issues|Run `npm (?:audit|fund)`)|packages are looking for funding/i;
 var ERROR_ROW = /^(?:npm (?:ERR!|error)|yarn error|\[ERROR\]|BUILD FAILED)/i;
 var DEPRECATION_ROW = /^npm warn deprecated/i;
 var WARNING_ROW = /^(?:npm warn|yarn warn|\[WARNING\])/i;
 var DIAGNOSTIC_START = /^error(?:\[|:)/i;
 var WARNING_DIAGNOSTIC_START = /^warning(?:\[|:)/i;
-var DIAGNOSTIC_CONTINUATION = /^\s*(?:-->|\||\d+\s*\||=)/;
+var DIAGNOSTIC_CONTINUATION = /^\s*(?:-->|\||\d+\s*\||=|found\b)/;
 var COMPILING_ROW = /^Compiling\s+\S+/i;
 var DOWNLOAD_ROW = /^(?:Downloading\s+\S+|Fetching\s+)/i;
 var DEPRECATION_SAMPLES = 3;
@@ -306,17 +345,18 @@ function buildOutput(input) {
   let deprecationCount = 0;
   let compiled = 0;
   let downloaded = 0;
-  let inDiagnostic = false;
+  let openDiagnostic = null;
   let offset = 0;
   for (; ; ) {
     const newline = input.indexOf("\n", offset);
     const end = newline < 0 ? input.length : newline;
     const row = input.slice(offset, end);
     const text = row.trim();
-    if (inDiagnostic && text !== "" && DIAGNOSTIC_CONTINUATION.test(row)) {
-      errors.push(row);
+    if (openDiagnostic !== null && text !== "" && DIAGNOSTIC_CONTINUATION.test(row)) {
+      if (openDiagnostic === "error") errors.push(row);
+      else if (warningCount <= WARNING_SAMPLES) warnings.push(row);
     } else {
-      inDiagnostic = false;
+      openDiagnostic = null;
       if (ERROR_ROW.test(text)) {
         errors.push(row);
       } else if (DEPRECATION_ROW.test(text)) {
@@ -324,20 +364,22 @@ function buildOutput(input) {
         if (deprecated.length < DEPRECATION_SAMPLES) deprecated.push(row);
       } else if (WARNING_ROW.test(text)) {
         warningCount += 1;
-        if (warnings.length < WARNING_SAMPLES) warnings.push(row);
+        if (warningCount <= WARNING_SAMPLES) warnings.push(row);
       } else if (DIAGNOSTIC_START.test(text) || text.startsWith("error -->")) {
         errors.push(row);
-        inDiagnostic = true;
+        openDiagnostic = "error";
       } else if (WARNING_DIAGNOSTIC_START.test(text) || text.startsWith("warning -->")) {
         warningCount += 1;
-        if (warnings.length < WARNING_SAMPLES) warnings.push(row);
-        inDiagnostic = true;
+        if (warningCount <= WARNING_SAMPLES) warnings.push(row);
+        openDiagnostic = "warning";
       } else if (COMPILING_ROW.test(text)) {
         compiled += 1;
       } else if (DOWNLOAD_ROW.test(text)) {
         downloaded += 1;
       } else if (SUMMARY_ROW.test(text)) {
         summaries.push(row);
+      } else if (text !== "") {
+        return input;
       }
     }
     if (newline < 0) break;
@@ -554,10 +596,20 @@ dedupLog.filterName = "dedup-log";
  */
 var NOISE = new Set(LS_NOISE_DIRS);
 var DATE_COLUMN = /\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}|\d{2}:\d{2})\s+/;
+var SIZE_COLUMN = /^(\d{1,3}(?:,\d{3})+|\d+)(?:[.,](\d+))?([KMGTPE])?(?:i?B)?$/i;
+var SIZE_UNITS = { "": 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4, P: 1024 ** 5, E: 1024 ** 6 };
 function humanSize(bytes) {
   if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)}M`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}K`;
   return `${bytes}B`;
+}
+function parseSize(column) {
+  const match = SIZE_COLUMN.exec(column);
+  if (match === null) return void 0;
+  const whole = Number(match[1].replaceAll(",", ""));
+  const fraction = match[2] === void 0 ? 0 : Number(`0.${match[2]}`);
+  const bytes = (whole + fraction) * SIZE_UNITS[(match[3] ?? "").toUpperCase()];
+  return Number.isFinite(bytes) ? Math.round(bytes) : void 0;
 }
 function ls(input) {
   let directoryRows = "";
@@ -581,15 +633,9 @@ function ls(input) {
 `;
           directoryCount += 1;
         } else if (type === "-" || type === "l") {
-          let bytes = 0;
-          for (let index = columns.length - 1; index >= 0; index -= 1) {
-            const number = Number(columns[index]);
-            if (Number.isInteger(number) && String(number) === columns[index]) {
-              bytes = number;
-              break;
-            }
-          }
-          fileRows += `${name}  ${humanSize(bytes)}
+          const size = parseSize(columns.at(-1));
+          fileRows += size === void 0 ? `${name}
+` : `${name}  ${humanSize(size)}
 `;
           fileCount += 1;
           const dot = name.lastIndexOf(".");
@@ -745,10 +791,12 @@ searchList.filterName = "search-list";
  * LICENSE.
  */
 var OPENING_SIGNALS = [
-  [/^[*|/\\ ]*commit [0-9a-f]{7,40}$/m, gitLog],
+  [COMMIT_LINE, gitLog],
   [/^(?:diff --git |@@ )/m, gitDiff],
   [/^(?:On branch |nothing to commit|Changes (?:not |to be )|Untracked files:)/m, gitStatus],
-  [/^(?:npm (?:warn|error|ERR!)|yarn (?:warn|error)|\s*Compiling\s+\S+|\s*Downloading\s+\S+|added \d+ package|\[ERROR\]|BUILD (?:SUCCESS|FAILED)|\s*Finished\s+|Successfully (?:installed|built)|ERROR:)/im, buildOutput]
+  // Cargo gives a target count. A bare "Finished in ..." can end a test report.
+  [/^(?:npm (?:warn|error|ERR!)|yarn (?:warn|error)|\s*Compiling\s+\S+|\s*Downloading\s+\S+|added \d+ package|\[ERROR\]|BUILD (?:SUCCESS|FAILED)|\s*Finished .*target\(s\) in |Successfully (?:installed|built))/im, buildOutput],
+  [/^ERROR:/m, buildOutput]
 ];
 var LISTING_ROW = /^[-dlbcps][rwx-]{9}/;
 var PORCELAIN_ROW2 = /^(?!  )[ MADRCU?!][ MADRCU?!] \S/;
@@ -1033,9 +1081,21 @@ function injectResponses(payload, segment) {
   return result(payload, true, "injected");
 }
 
+// src/response-body.js
+function discardResponseBody(response) {
+  try {
+    const body = response?.body;
+    if (!body || body.locked || response.bodyUsed) return;
+    void Promise.resolve(body.cancel()).catch(() => {
+    });
+  } catch {
+  }
+}
+
 // src/token-saver/headroom.js
 var DEFAULT_TIMEOUT_MS = 3e3;
 var MIN_SHRINK_RATIO = 0.05;
+var MAX_PROXY_RESPONSE_BYTES = 8 * 1024 * 1024;
 var HEADROOM_DEFAULT_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 function normalizeTimeout(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
@@ -1066,21 +1126,21 @@ function describeFetchError(error) {
   const cause = error?.cause;
   const code = cause?.code || error?.code;
   const message = String(cause?.message || error?.message || error);
-  return code ? `${code}: ${message}` : message;
+  const safe = message.replace(/https?:\/\/[^\s"'<>]+/gi, "[endpoint]");
+  return code ? `${code}: ${safe}` : safe;
 }
 function buildCompressEndpoint(url) {
   const raw = String(url ?? "").trim();
   if (raw === "") return "";
   try {
     const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password) return "";
     parsed.pathname = `${parsed.pathname.replace(/\/$/, "")}/v1/compress`;
     parsed.hash = "";
     return parsed.toString();
   } catch {
-    const withoutHash = raw.replace(/#.*$/, "");
-    const [base, query = ""] = withoutHash.split("?", 2);
-    const endpoint = `${base.replace(/\/$/, "")}/v1/compress`;
-    return query ? `${endpoint}?${query}` : endpoint;
+    return "";
   }
 }
 function captureSizeSnapshot(body) {
@@ -1104,6 +1164,7 @@ async function callCompress(url, messages, model, timeoutMs, compressUserMessage
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
+      redirect: "error",
       // The caller's abort rides along, but the timeout is this feature's own:
       // a slow compressor must cost the turn its budget, not the whole window.
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
@@ -1113,14 +1174,15 @@ async function callCompress(url, messages, model, timeoutMs, compressUserMessage
     return null;
   }
   if (!response.ok) {
+    discardResponseBody(response);
     setDiagnostic(diagnostics, `proxy returned HTTP ${response.status}`);
     return null;
   }
   let data;
   try {
-    data = await response.json();
+    data = await readJsonBounded(response);
   } catch (error) {
-    setDiagnostic(diagnostics, `proxy response was not JSON (${error?.message ?? error})`);
+    setDiagnostic(diagnostics, error instanceof SyntaxError ? `proxy response was not JSON (${error?.message ?? error})` : `proxy response rejected (${error?.message ?? error})`);
     return null;
   }
   if (!Array.isArray(data?.messages)) {
@@ -1129,9 +1191,57 @@ async function callCompress(url, messages, model, timeoutMs, compressUserMessage
   }
   return data;
 }
+async function readJsonBounded(response, maxBytes = MAX_PROXY_RESPONSE_BYTES) {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    discardResponseBody(response);
+    throw new Error("response exceeds the size limit");
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("response exceeds the size limit");
+    return JSON.parse(text);
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (; ; ) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {
+        });
+        throw new Error("response exceeds the size limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+  return JSON.parse(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8"));
+}
+var PURE_RESPONSES_PART_TYPES = /* @__PURE__ */ new Set(["input_text", "output_text", "text"]);
 function hasUnsafeResponsesInput(body) {
   if (!Array.isArray(body?.input)) return false;
-  return body.input.some((item) => item !== null && typeof item === "object" && !Array.isArray(item) && typeof item.type === "string" && item.type !== "message");
+  return body.input.some((item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
+    if (typeof item.type === "string" && item.type !== "message") return true;
+    const content = item.content;
+    if (typeof content === "string") return false;
+    if (!Array.isArray(content)) return content !== void 0;
+    return content.some((part) => {
+      if (typeof part === "string") return false;
+      if (!part || typeof part !== "object" || Array.isArray(part)) return true;
+      if (!PURE_RESPONSES_PART_TYPES.has(part.type) || typeof part.text !== "string") return true;
+      return Object.keys(part).some((key) => key !== "type" && key !== "text");
+    });
+  });
 }
 function textOfOpenAiContent(content) {
   if (typeof content === "string") return content;
@@ -1165,30 +1275,37 @@ function applyClaudeMessages(body, projection, compressed, diagnostics) {
     setDiagnostic(diagnostics, "proxy response did not match the message count");
     return false;
   }
-  let index = 0;
-  if (slots[0]?.kind === "system") {
-    const text = typeof compressed[0]?.content === "string" ? compressed[0].content : null;
-    if (text === null || text === "") {
-      setDiagnostic(diagnostics, "proxy response dropped the system prompt text");
-      return false;
-    }
-    body.system = text;
-    index = 1;
-  }
-  for (; index < slots.length; index += 1) {
-    const slot = slots[index];
-    if (compressed[index]?.role !== sent[index].role) {
+  const updates = [];
+  for (let index = 0; index < slots.length; index += 1) {
+    const returned = compressed[index];
+    if (!returned || typeof returned !== "object" || Array.isArray(returned) || returned.role !== sent[index].role) {
       setDiagnostic(diagnostics, "proxy response did not preserve message order");
       return false;
     }
+    const slot = slots[index];
+    if (slot.kind === "system") {
+      if (typeof returned.content !== "string" || returned.content === "") {
+        setDiagnostic(diagnostics, "proxy response dropped the system prompt text");
+        return false;
+      }
+      updates.push({ kind: "system", text: returned.content });
+      continue;
+    }
     if (slot.kind !== "message") continue;
-    const text = textOfOpenAiContent(compressed[index]?.content);
+    const text = textOfOpenAiContent(returned.content);
     if (text === null || text === "") {
       setDiagnostic(diagnostics, "proxy response missing text content for a message");
       return false;
     }
-    slot.blocks.length = 0;
-    slot.blocks.push({ type: "text", text });
+    updates.push({ kind: "message", slot, text });
+  }
+  for (const update of updates) {
+    if (update.kind === "system") {
+      body.system = update.text;
+      continue;
+    }
+    update.slot.blocks.length = 0;
+    update.slot.blocks.push({ type: "text", text: update.text });
   }
   return true;
 }
@@ -1197,7 +1314,8 @@ function projectResponsesInput(body) {
   const messages = [];
   for (const item of body.input) {
     const text = textOfOpenAiContent(item?.content) ?? "";
-    messages.push({ role: item?.role === "assistant" ? "assistant" : "user", content: text });
+    const role = ["assistant", "system", "developer"].includes(item?.role) ? item.role : "user";
+    messages.push({ role, content: text });
     slots.push({ kind: "message", item });
   }
   return { messages, slots };
@@ -1207,6 +1325,7 @@ function applyResponsesInput(slots, compressed, diagnostics) {
     setDiagnostic(diagnostics, "proxy response did not match the input count");
     return false;
   }
+  const updates = [];
   for (let index = 0; index < slots.length; index += 1) {
     const returned = compressed[index];
     if (returned?.role !== slots[index].item.role) {
@@ -1219,8 +1338,51 @@ function applyResponsesInput(slots, compressed, diagnostics) {
       return false;
     }
     const item = slots[index].item;
-    item.content = [{ type: typeof item.content?.[0]?.type === "string" && item.content[0].type === "output_text" ? "output_text" : "input_text", text }];
+    const type = item.content?.[0]?.type === "output_text" ? "output_text" : "input_text";
+    const content = typeof item.content === "string" ? text : [{ type, text }];
+    updates.push({ item, content });
   }
+  for (const update of updates) update.item.content = update.content;
+  return true;
+}
+function projectChatMessages(body, diagnostics) {
+  const messages = [];
+  for (const message of body.messages) {
+    if (!message || typeof message !== "object" || Array.isArray(message) || !["system", "user", "assistant"].includes(message.role) || typeof message.content !== "string" || Object.keys(message).some((key) => key !== "role" && key !== "content")) {
+      setDiagnostic(diagnostics, "skipped: chat message with tools or structured content is not safe to compress");
+      return null;
+    }
+    messages.push({ role: message.role, content: message.content });
+  }
+  return messages;
+}
+function applyChatMessages(body, sent, compressed, diagnostics) {
+  if (!Array.isArray(compressed) || compressed.length !== sent.length) {
+    setDiagnostic(diagnostics, "proxy response did not match the message count");
+    return false;
+  }
+  const next = [];
+  for (let index = 0; index < sent.length; index += 1) {
+    const returned = compressed[index];
+    if (!returned || typeof returned !== "object" || Array.isArray(returned) || returned.role !== sent[index].role) {
+      setDiagnostic(diagnostics, "proxy response did not preserve message order");
+      return false;
+    }
+    if (Object.keys(returned).some((key) => key !== "role" && key !== "content")) {
+      setDiagnostic(diagnostics, "proxy response added unsupported message fields");
+      return false;
+    }
+    if (typeof returned.content !== "string") {
+      setDiagnostic(diagnostics, "proxy response missing text content for a message");
+      return false;
+    }
+    if (sent[index].content.length > 0 && returned.content.length === 0 || sent[index].content.length === 0 && returned.content.length > 0) {
+      setDiagnostic(diagnostics, "proxy response emptied or invented message content");
+      return false;
+    }
+    next.push({ role: returned.role, content: returned.content });
+  }
+  body.messages = next;
   return true;
 }
 async function compressWithHeadroom(payload, options = {}) {
@@ -1235,6 +1397,10 @@ async function compressWithHeadroom(payload, options = {}) {
     setDiagnostic(diagnostics, "missing proxy URL");
     return null;
   }
+  if (buildCompressEndpoint(url) === "") {
+    setDiagnostic(diagnostics, "invalid proxy URL");
+    return null;
+  }
   if (payload === null || typeof payload !== "object") {
     setDiagnostic(diagnostics, "missing request body");
     return null;
@@ -1246,9 +1412,11 @@ async function compressWithHeadroom(payload, options = {}) {
         setDiagnostic(diagnostics, "the chat payload carries no messages");
         return null;
       }
-      const data = await callCompress(url, payload.messages, model, budget, compressUserMessages, diagnostics, signal);
+      const projection = projectChatMessages(payload, diagnostics);
+      if (projection === null) return null;
+      const data = await callCompress(url, projection, model, budget, compressUserMessages, diagnostics, signal);
       if (data === null) return null;
-      payload.messages = data.messages;
+      if (applyChatMessages(payload, projection, data.messages, diagnostics) !== true) return null;
       diagnostics.after = captureSizeSnapshot(payload);
       return data;
     }

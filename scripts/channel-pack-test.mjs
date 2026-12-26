@@ -8,10 +8,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { registerHooks } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
 import { verifyChannelModelActions } from './channel-model-actions-test.mjs'
 import { verifyChannelCreditsUi } from './channel-credits-ui-test.mjs'
 import { verifyChannelCreditsRpc } from './channel-credits-rpc-test.mjs'
 import { verifyChannelImagePricing } from './channel-image-pricing-test.mjs'
+import { verifyMinimaxFailover } from './minimax-failover-test.mjs'
+import { verifyTraeMaxContextRpc } from './trae-max-context-rpc-test.mjs'
+import { verifyTraeAccountRateLimits, verifyTraeRateLimitCooldowns } from './trae-rate-limit-test.mjs'
+import { verifyTraeBillingAdapter } from './trae-billing-adapter-test.mjs'
+import { verifyRaccoonRestriction } from './raccoon-restriction-test.mjs'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-channel-pack-'))
 const kernel = new URL('./lib/channel-pack-kernel.mjs', import.meta.url).href
@@ -19,6 +25,7 @@ const sourceMode = process.argv.includes('--source')
 const ts = sourceMode ? (await import('typescript')).default : undefined
 const RealContext = sourceMode ? (await import('@deepseek-ai/cordis')).Context : undefined
 const RealBlockAssembler = sourceMode ? (await import('@deepseek-ai/dsh-llm')).BlockAssembler : undefined
+const hostRetryPolicy = sourceMode ? (await import('@deepseek-ai/dsh-llm')).resolveRetryPolicy(undefined, 'fixture') : undefined
 const realLlmInvariant = sourceMode ? await import('@deepseek-ai/dsh-llm/invariant') : undefined
 const sourceRoot = new URL('../vendor/channel-pack/src/', import.meta.url).href
 const llmKernel = `data:text/javascript,${encodeURIComponent(`
@@ -67,8 +74,20 @@ const hooks = registerHooks({
 process.env.DSH_CHANNEL_PACK_STATE_DIR = scratch
 process.env.DSH_HOME = scratch
 process.env.DSH_OPENAI_GATEWAY_ENABLED = '0'
+process.env.QODER_UMID_CACHE_PATH = path.join(scratch, 'missing-umid.json')
 process.env.QODER_MACHINE_TOKEN_PATH = path.join(scratch, 'machine-token.json')
 process.env.QODER_RUNTIME_INFO = path.join(scratch, 'missing-runtime-info.exe')
+if (process.argv.includes('--trae-identity-child')) {
+  try {
+    const { traeChatDeviceId, traeChatMachineId } = await import('../vendor/channel-pack/src/trae.ts')
+    const input = { uid: '7300000000000000001', device_id: '', machine_id: '' }
+    console.log(JSON.stringify([traeChatDeviceId(input), traeChatMachineId(input)]))
+  } finally {
+    hooks.deregister()
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
+  process.exit(0)
+}
 const savedFetch = globalThis.fetch
 const fetched = []
 /**
@@ -139,20 +158,58 @@ const state = {
 fs.mkdirSync(path.join(scratch, 'channel-pack'))
 fs.writeFileSync(path.join(scratch, 'channel-pack/state.json'), JSON.stringify(state))
 try {
+  if (!process.argv.includes('--channels-only')) {
+    const { stubUpstream, chatFrames } = await import('./lib/fake-kernel.mjs')
+    const stub = await stubUpstream({ listing: ['mimo-v2.6-flash-free'], answer: () => ({ body: chatFrames('anonymous-ok') }) })
+    process.env.OUR_FREE_MODEL_BASE = stub.base
+    dispose.push(() => stub.close())
+  }
   const pack = await import(sourceMode ? '../vendor/channel-pack/src/index.ts' : '../vendor/channel-pack/pack.js')
   const { apply } = pack
+  // Mount a second plugin first, using the unqualified names it owns on the same host.
+  const sibling = new Map()
+  const otherPlugin = {
+    apply(host) {
+      for (const id of ['qoder', 'qodercn', 'trae', 'cline', 'loomy', 'raccoon', 'minimax', 'minimaxintl', 'gemini', 'zcode']) {
+        const service = Object.freeze({ plugin: 'dsh-codearts', id })
+        sibling.set(id, service)
+        host.provide(`${id}Auth`, service)
+      }
+    },
+  }
+  otherPlugin.apply(ctx)
   const otherLobsteraiAuth = services.lobsteraiAuth
   apply(ctx, { disableOpencode: true, outlet })
   await new Promise(resolve => setImmediate(resolve))
+  if (process.argv.includes('--raccoon-only')) {
+    await verifyRaccoonRestriction()
+  } else if (process.argv.includes('--trae-only')) {
+    const { TraeAdapter } = await import('../vendor/channel-pack/src/trae-adapter.ts')
+    await verifyTraeChatDeviceId()
+    await verifyTraeHeaderAlignment()
+    await verifyTraeCatalogHostFallback()
+    await verifyTraeEdgeBlocked()
+    await verifyTraeModelConfigNames()
+    await verifyTraeRateLimitCooldowns(TraeAdapter)
+    await verifyTraeBillingAdapter(TraeAdapter)
+    await verifyTraeAccountRateLimits({ ctx, adapter: adapters.get('trae'), creds, outletState })
+  } else {
+  for (const [id, service] of sibling) {
+    assert.equal(ctx.get(`${id}Auth`), service, `other plugin retains ${id}Auth`)
+    const own = ctx.get(`our-free-model:${id}Auth`)
+    assert.notEqual(own, service)
+    assert.equal(own?.product.id, id, `OFM owns a separate ${id} service`)
+  }
+  console.log('ok  #1282: both plugins retain their authentication services, including both MiniMax sites')
   assert.equal(services.lobsteraiAuth, otherLobsteraiAuth, 'OFM never replaces the other plugin\'s bare LobsterAI service')
   assert.ok(services['our-free-model:lobsteraiAuth'], 'OFM registers its own namespaced LobsterAI service')
   assert.notEqual(services['our-free-model:lobsteraiAuth'], otherLobsteraiAuth)
   assert.equal(services['our-free-model:lobsteraiAuth'].product.id, 'lobsterai')
   console.log('ok  #1080: OFM and another plugin retain separate LobsterAI authentication services')
   assert.equal(adapters.has('opencode'), false, 'disabled account provider is not registered')
-  assert.equal(adapters.size, 10, 'all other account providers remain registered')
+  assert.equal(adapters.size, 11, 'all other account providers remain registered')
   verifyChannelImagePricing(adapters)
-  console.log('ok  十渠道同步图片计价：缺失及默认方法兜底，厂商计价优先，重复图片与已卸载图片正确计数')
+  console.log('ok  十一渠道同步图片计价：缺失及默认方法兜底，厂商计价优先，重复图片与已卸载图片正确计数')
   assert.equal(writes.length, 0, 'mount neither creates nor deletes credentials')
   assert.equal(fetched.some(url => url.includes('opencode') || url.includes('models.dev')), false, 'no OpenCode capability/catalog warmup')
   assert.deepEqual(ctx.accountPool.listAccountsByProvider('opencode'), state.accounts.filter(entry => entry.provider === 'opencode'), 'historical account data survives')
@@ -181,6 +238,7 @@ try {
   const beforeUnsupportedFetch = fetched.length
   for (const entry of unsupportedAccounts) {
     assert.equal(adapters.has(entry.provider), false, 'unsupported provider is never registered')
+    assert.equal(ctx[`our-free-model:${entry.provider}Auth`], undefined, 'unsupported auth service is never mounted')
     assert.equal(ctx[`${entry.provider}Auth`], undefined, 'unsupported auth service is never mounted')
     for (const [method, payload] of [
       ...['account.create', 'account.list', 'credits.status', 'credits.balances', 'credits.claimAll', 'model.list', 'provider.setEnabled', 'credits.permanentLock'].map(method => [method, { provider: entry.provider }]),
@@ -200,9 +258,9 @@ try {
   // than asserting an empty state after a skipped/failed run.
   await ctx.accountPool.addAccount({ id: 'automatic-loomy', provider: 'loomy', nickname: 'Auto fixture', enabled: true, refreshable: false, credentialRef: 'AUTO_LOOMY_FIXTURE', createdAt: 1 })
   creds.set('AUTO_LOOMY_FIXTURE', { value: '{"token":"fixture"}' })
-  const savedClaim = ctx.loomyAuth.claimDailyQuota
+  const savedClaim = ctx['our-free-model:loomyAuth'].claimDailyQuota
   let automaticClaims = 0
-  ctx.loomyAuth.claimDailyQuota = async () => { automaticClaims++; return { kind: 'claimed', credit: 1, streakDays: 1, isStreakDay: false } }
+  ctx['our-free-model:loomyAuth'].claimDailyQuota = async () => { automaticClaims++; return { kind: 'claimed', credit: 1, streakDays: 1, isStreakDay: false } }
   await call('usage.autoCheckin', { enabled: true })
   let automatic
   for (let n = 0; n < 100; n++) {
@@ -216,18 +274,383 @@ try {
   assert.equal(fetched.length, beforeUnsupportedFetch, 'automatic check-in sends no unsupported upstream request')
   assert.equal(automaticClaims, 1, 'supported channel actually signed in')
   assert.equal(writes.length, 0, 'startup and automatic check-in preserve all historical credentials')
-  ctx.loomyAuth.claimDailyQuota = savedClaim
+  ctx['our-free-model:loomyAuth'].claimDailyQuota = savedClaim
   await ctx.accountPool.removeAccount('automatic-loomy')
   creds.delete('AUTO_LOOMY_FIXTURE')
-  console.log(`ok  ${sourceMode ? 'source modules' : 'generated pack'}: 10 providers, no OpenCode registration/warmup, historical data retained, account RPCs refused`)
+  console.log(`ok  ${sourceMode ? 'source modules' : 'generated pack'}: 11 providers, no OpenCode registration/warmup, historical data retained, account RPCs refused`)
+  for (const provider of ['qoder', 'qodercn', 'lobsterai', 'zcode', 'trae', 'cline', 'loomy', 'raccoon', 'minimax', 'minimaxintl']) {
+    const auth = ctx[`our-free-model:${provider}Auth`]
+    const startMethod = provider === 'loomy' ? 'startWechatLogin' : 'startLogin'
+    const previousStart = auth[startMethod]
+    const persistMethod = provider === 'loomy' ? 'persistWechatLogin' : ['raccoon', 'minimax', 'minimaxintl'].includes(provider) ? 'persistLogin' : undefined
+    const previousPersist = persistMethod ? auth[persistMethod] : undefined
+    let latePersist = 0
+    let finish, closed = false
+    const result = new Promise(resolve => { finish = resolve })
+    try {
+      auth[startMethod] = async () => ({ loginUrl: 'https://example.invalid/', result, close: async () => { closed = true } })
+      if (persistMethod) auth[persistMethod] = async () => { latePersist++; throw new Error('late login must not persist') }
+      const created = await call('account.create', { provider })
+      assert.equal(created.ok, true)
+      const accountId = created.value.accountId
+      assert.equal((await call('account.delete', { accountId })).ok, true)
+      assert.equal(closed, true, `deleting an unfinished ${provider} login closes the flow`)
+      finish({ access: JSON.stringify({ access_token: 'fixture-stale', nickname: 'stale' }) })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(ctx.accountPool.findAccount(accountId), undefined)
+      assert.equal(latePersist, 0, `deleted ${provider} login must not write late credentials`)
+    } finally {
+      auth[startMethod] = previousStart
+      if (persistMethod) auth[persistMethod] = previousPersist
+    }
+  }
+  console.log('ok  deleting an account closes its pending login and ignores late completion across ten providers')
+  {
+    const auth = ctx['our-free-model:qoderAuth']
+    const oldStart = auth.startLogin, oldSet = ctx.credentials.set
+    const previousOutlet = { ...outletState }
+    let finishLogin, releaseWrite, signalWrite
+    const beganWrite = new Promise(resolve => { signalWrite = resolve })
+    const blockedWrite = new Promise(resolve => { releaseWrite = resolve })
+    const result = new Promise(resolve => { finishLogin = resolve })
+    try {
+      outletState.active = true
+      outletState.respond = async () => new Response(JSON.stringify({ name: 'fixture-name' }))
+      auth.startLogin = async () => ({ loginUrl: 'https://example.invalid/', result, close: async () => {} })
+      ctx.credentials.set = async (ref, value) => { signalWrite(); await blockedWrite; return oldSet(ref, value) }
+      const created = await call('account.create', { provider: 'qoder' })
+      const accountId = created.value.accountId
+      const ref = ctx.accountPool.findAccount(accountId).credentialRef
+      const access = JSON.stringify({ access_token: 'fixture-token' })
+      creds.set(ref, { value: access })
+      finishLogin({ access })
+      await beganWrite
+      let deleted = false
+      const deletion = call('account.delete', { accountId }).then(value => { deleted = true; return value })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(deleted, false, 'delete waits for a nickname write already in progress')
+      releaseWrite()
+      assert.equal((await deletion).ok, true)
+      assert.equal(creds.has(ref), false, 'the late nickname write cannot restore deleted credentials')
+    } finally {
+      releaseWrite()
+      auth.startLogin = oldStart
+      ctx.credentials.set = oldSet
+      Object.assign(outletState, previousOutlet)
+    }
+    console.log('ok  Qoder deletion waits for an in-progress nickname write')
+  }
+  for (const provider of ['zcode', 'qoder', 'qodercn', 'lobsterai', 'trae', 'cline', 'loomy', 'raccoon', 'minimax', 'minimaxintl', 'gemini']) {
+    const auth = ctx[`our-free-model:${provider}Auth`]
+    const startMethod = provider === 'loomy' ? 'startWechatLogin' : 'startLogin'
+    const oldStart = auth[startMethod]
+    let closes = 0
+    try {
+      auth[startMethod] = async () => ({ loginUrl: 'https://example.invalid/', result: new Promise(() => {}), close: async () => {
+        if (++closes === 1) throw new Error('fixture pending write')
+      } })
+      const created = await call('account.create', { provider })
+      const accountId = created.value.accountId
+      assert.equal((await call('account.delete', { accountId })).ok, false)
+      assert.ok(ctx.accountPool.findAccount(accountId), 'failed close preserves the account for a safe retry')
+      assert.equal((await call('account.delete', { accountId })).ok, true)
+      assert.equal(ctx.accountPool.findAccount(accountId), undefined)
+      assert.equal(closes, 2)
+    } finally { auth[startMethod] = oldStart }
+  }
+  console.log('ok  all providers preserve the account and retry when pending login close fails')
+  for (const provider of ['gemini', 'loomy', 'raccoon', 'minimax', 'minimaxintl']) {
+    const auth = ctx[`our-free-model:${provider}Auth`]
+    const startMethod = provider === 'loomy' ? 'startWechatLogin' : 'startLogin'
+    const persistMethod = provider === 'loomy' ? 'persistWechatLogin' : 'persistLogin'
+    const oldStart = auth[startMethod], oldPersist = auth[persistMethod]
+    let finishLogin, releaseWrite, signalWrite
+    const startedWrite = new Promise(resolve => { signalWrite = resolve })
+    const blockedWrite = new Promise(resolve => { releaseWrite = resolve })
+    const result = new Promise(resolve => { finishLogin = resolve })
+    try {
+      auth[startMethod] = async () => ({ loginUrl: 'https://example.invalid/', result, close: async () => {} })
+      auth[persistMethod] = async (_credential, { refName }) => {
+        signalWrite()
+        await blockedWrite
+        await ctx.credentials.set(refName, 'fixture-late-credential')
+        return { access: '{}', expires: 0 }
+      }
+      const created = await call('account.create', { provider })
+      assert.equal(created.ok, true)
+      const accountId = created.value.accountId
+      const ref = ctx.accountPool.findAccount(accountId).credentialRef
+      finishLogin({ access_token: 'fixture-token' })
+      await startedWrite
+      let deleted = false
+      const deletion = call('account.delete', { accountId }).then(value => { deleted = true; return value })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(deleted, false, `${provider} delete waits for a login write already in progress`)
+      releaseWrite()
+      assert.equal((await deletion).ok, true)
+      assert.equal(creds.has(ref), false, `${provider} late login write cannot restore deleted credentials`)
+    } finally {
+      releaseWrite()
+      auth[startMethod] = oldStart
+      auth[persistMethod] = oldPersist
+    }
+  }
+  for (const provider of ['minimax', 'minimaxintl']) {
+    const pool = ctx.accountPool, auth = ctx['our-free-model:' + provider + 'Auth']
+    const oldStart = auth.startLogin, oldSave = pool.store.save, oldUnset = ctx.credentials.unset
+    const tick = () => new Promise(resolve => setImmediate(resolve))
+    const enabled = async () => (await call('provider.status', { providers: [provider] })).value.statuses[provider].accounts.enabled
+    const before = await enabled()
+    for (const failure of ['unset', 'remove', 'none']) {
+      const grant = Promise.withResolvers(), entered = Promise.withResolvers(), release = Promise.withResolvers()
+      let unsets = 0, saves = 0
+      try {
+        auth.startLogin = async () => ({ result: grant.promise, loginUrl: 'https://example.invalid/', close() {} })
+        pool.store.save = async function (row) {
+          if (++saves === 2) { entered.resolve(); await release.promise }
+          if (failure === 'remove' && saves === 3) throw new Error('fixture state unavailable')
+          return oldSave.call(this, row)
+        }
+        ctx.credentials.unset = async ref => {
+          if (++unsets === 1 && failure === 'unset') throw new Error('private fixture detail')
+          return oldUnset(ref)
+        }
+        const { accountId } = (await call('account.create', { provider })).value
+        const ref = pool.findAccount(accountId).credentialRef
+        const payload = { provider, accountId }
+        grant.resolve({ access_token: 'fixture', expires_at: String(Date.now() + 60_000) })
+        await entered.promise
+        assert.ok(creds.has(ref))
+        const cancelling = call('login.cancel', payload)
+        await tick()
+        assert.equal(await enabled(), before, 'an in-progress cancellation cannot count as connected')
+        assert.deepEqual((await call('login.poll', payload)).value, { done: false })
+        release.resolve()
+        const result = await cancelling
+        assert.equal(result.ok, failure === 'none')
+        if (!result.ok) {
+          assert.doesNotMatch(JSON.stringify(result), /private fixture detail/)
+          assert.equal(await enabled(), before)
+          assert.notEqual((await call('login.poll', payload)).value.success, true)
+          assert.equal((await call('login.cancel', payload)).ok, true, 'cleanup can be retried')
+        }
+        assert.equal(unsets, failure === 'unset' ? 2 : 1)
+        assert.equal(saves, failure === 'remove' ? 4 : 3, 'the removal must be persisted')
+        assert.equal(creds.has(ref), false)
+        assert.equal(pool.findAccount(accountId), undefined)
+      } finally {
+        release.resolve(); auth.startLogin = oldStart; pool.store.save = oldSave; ctx.credentials.unset = oldUnset
+      }
+    }
+    // A placeholder is visible before the device grant URL is ready.
+    const creating = Promise.withResolvers(), grant = Promise.withResolvers(), pause = Promise.withResolvers()
+    let closed = 0
+    try {
+      auth.startLogin = async () => {
+        creating.resolve(); await pause.promise
+        return { result: grant.promise, loginUrl: 'https://example.invalid/', close() { closed++ } }
+      }
+      const request = call('account.create', { provider })
+      await creating.promise
+      const entry = pool.listAccountsByProvider(provider).at(-1)
+      assert.equal((await call('account.delete', { accountId: entry.id })).ok, true)
+      pause.resolve()
+      grant.resolve({ access_token: 'late fixture', expires_at: String(Date.now() + 60_000) })
+      assert.equal((await request).ok, false)
+      await tick()
+      assert.equal(closed, 1)
+      assert.equal(creds.has(entry.credentialRef), false)
+      assert.equal(pool.findAccount(entry.id), undefined)
+    } finally { pause.resolve(); auth.startLogin = oldStart }
+    try {
+      const original = pool.listAccountsByProvider(provider).map(row => row.id)
+      let attempts = 0
+      pool.store.save = async function (row) {
+        if (++attempts === 1) throw new Error('fixture save failed')
+        return oldSave.call(this, row)
+      }
+      assert.equal((await call('account.create', { provider })).ok, false)
+      assert.equal(await enabled(), before)
+      assert.deepEqual(pool.listAccountsByProvider(provider).map(row => row.id), original)
+    } finally { pool.store.save = oldSave }
+  }
+  console.log('ok MiniMax: both sites fence cancellation, retry cleanup and discard a late device grant')
+  console.log('ok  deleting five providers waits for in-progress login credential writes')
+  for (const provider of ['qoder', 'qodercn', 'trae', 'cline', 'raccoon', 'gemini', 'lobsterai', 'minimax', 'minimaxintl']) {
+    const auth = ctx[`our-free-model:${provider}Auth`]
+    const accountId = `refresh-delete-${provider}`
+    const ref = `RACE_${provider.toUpperCase()}`
+    const input = { access_token: 'old-access', security_oauth_token: 'old-access', refresh_token: 'old-refresh',
+      uid: 'fixture', machine_id: 'machine', device_id: 'device', token_type: 'Bearer', scope: 'agent.default',
+      expire_time: 1, expires_at: '1', expiry: '2000-01-01T00:00:00Z' }
+    const rotated = { ...input, access_token: 'new-access', refresh_token: 'new-refresh', expires_at: String(Date.now() + 7200000) }
+    const originalSet = ctx.credentials.set
+    const method = provider.startsWith('minimax') ? 'refreshCredentialFor' : 'refreshCredential'
+    const previousRefresh = auth[method]
+    const previousOutlet = { ...outletState }
+    let entered, release
+    const writing = new Promise(resolve => { entered = resolve })
+    const gate = new Promise(resolve => { release = resolve })
+    try {
+      await ctx.accountPool.addAccount({ id: accountId, provider, nickname: accountId, enabled: true, credentialRef: ref, refreshable: true, createdAt: 1 })
+      creds.set(ref, { value: JSON.stringify(input) })
+      ctx.credentials.set = async (key, value) => {
+        if (key === ref) { entered(); await gate }
+        return originalSet(key, value)
+      }
+      if (provider === 'raccoon') {
+        outletState.active = true
+        outletState.respond = async () => Response.json({ code: 0, data: rotated })
+      } else auth[method] = async () => rotated
+      const refreshing = auth.refreshAccountCredential(ref, ctx.accountPool, accountId).catch(() => {})
+      let timer
+      await Promise.race([writing, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${provider} did not reach refresh write`)), 2000) })]).finally(() => clearTimeout(timer))
+      let deleted = false
+      const deletion = call('account.delete', { accountId }).then(value => { deleted = true; return value })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(deleted, false, `${provider}: deletion waits for ongoing refresh write`)
+      release()
+      assert.equal((await deletion).ok, true)
+      await refreshing
+      assert.equal(creds.has(ref), false, `${provider}: refresh cannot restore deleted credentials`)
+      assert.equal(ctx.accountPool.findAccount(accountId), undefined)
+
+      // A network request that has not reached a commit must not block deletion.
+      await ctx.accountPool.addAccount({ id: accountId, provider, nickname: accountId, enabled: true, credentialRef: ref, refreshable: true, createdAt: 1 })
+      creds.set(ref, { value: JSON.stringify(input) })
+      ctx.credentials.set = originalSet
+      let requestEntered, finishRequest
+      const requested = new Promise(resolve => { requestEntered = resolve })
+      const networkGate = new Promise(resolve => { finishRequest = resolve })
+      const reply = async () => { requestEntered(); await networkGate; return rotated }
+      if (provider === 'raccoon') outletState.respond = async () => Response.json({ code: 0, data: await reply() })
+      else auth[method] = reply
+      const lateRefresh = auth.refreshAccountCredential(ref, ctx.accountPool, accountId).catch(() => {})
+      await requested
+      let deletionTimer
+      try {
+        const result = await Promise.race([
+          call('account.delete', { accountId }),
+          new Promise((_, reject) => { deletionTimer = setTimeout(() => reject(new Error(`${provider}: deletion blocked on network`)), 1000) }),
+        ])
+        assert.equal(result.ok, true)
+      } finally { clearTimeout(deletionTimer); finishRequest() }
+      await lateRefresh
+      assert.equal(creds.has(ref), false, `${provider}: late network renewal cannot restore deleted credentials`)
+    } finally {
+      release()
+      ctx.credentials.set = originalSet
+      if (provider !== 'raccoon') auth[method] = previousRefresh
+      Object.assign(outletState, previousOutlet)
+    }
+  }
+  console.log('ok  deleting accounts coordinates with in-flight refresh writes across nine providers')
+  for (const provider of ['qoder', 'qodercn', 'trae', 'cline', 'raccoon', 'gemini', 'lobsterai', 'minimax', 'minimaxintl']) {
+    const auth = ctx[`our-free-model:${provider}Auth`]
+    const ref = `RELOGIN_${provider.toUpperCase()}`
+    const old = { access_token: 'old', security_oauth_token: 'old', refresh_token: 'old-refresh', uid: 'fixture', machine_id: 'machine', device_id: 'device', token_type: 'Bearer', scope: 'agent.default', expire_time: 1, expires_at: '1', expiry: '2000-01-01T00:00:00Z' }
+    const renewed = { ...old, access_token: 'stale-renewal' }
+    const replacement = { ...old, access_token: 'new-login', refresh_token: 'new-login-refresh', user_id: 'fixture', phone: '1234', nickname: 'fixture' }
+    const method = provider.startsWith('minimax') ? 'refreshCredentialFor' : 'refreshCredential'
+    const oldRefresh = auth[method], oldSchedule = auth.scheduleRefresh, oldSet = ctx.credentials.set
+    const previousOutlet = { ...outletState }
+    let entered, release
+    const writing = new Promise(resolve => { entered = resolve })
+    const gate = new Promise(resolve => { release = resolve })
+    try {
+      creds.set(ref, { value: JSON.stringify(old) })
+      if (provider === 'raccoon') {
+        outletState.active = true
+        outletState.respond = async () => Response.json({ code: 0, data: renewed })
+      } else auth[method] = async () => renewed
+      auth.scheduleRefresh = () => {}
+      ctx.credentials.set = async (key, value) => {
+        if (key === ref && JSON.parse(value).access_token === 'stale-renewal') { entered(); await gate }
+        return oldSet(key, value)
+      }
+      const refreshing = auth.refreshAccountCredential(ref).catch(() => {})
+      let timer
+      await Promise.race([writing, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${provider} did not begin refresh write`)), 2000) })]).finally(() => clearTimeout(timer))
+      const login = provider === 'gemini' || provider === 'raccoon' || provider.startsWith('minimax')
+        ? auth.persistLogin(replacement, { refName: ref })
+        : auth.persistLogin({ access: JSON.stringify(replacement), expires: 0, loginUrl: 'fixture', refreshable: true }, { refName: ref })
+      release()
+      await Promise.all([refreshing, login])
+      assert.equal(JSON.parse(creds.get(ref).value).access_token, 'new-login', `${provider}: a newer login must win over the old refresh`)
+    } finally {
+      release()
+      ctx.credentials.set = oldSet
+      auth[method] = oldRefresh
+      auth.scheduleRefresh = oldSchedule
+      Object.assign(outletState, previousOutlet)
+      creds.delete(ref)
+    }
+  }
+  console.log('ok  a replacement login wins over an in-progress old renewal across nine providers')
+  {
+    const id = 'fixture-delete-storage-failure', ref = 'RACE_STORAGE_FAILURE'
+    const unset = ctx.credentials.unset
+    try {
+      await ctx.accountPool.addAccount({ id, provider: 'gemini', nickname: id, enabled: true, credentialRef: ref, refreshable: true, createdAt: 1 })
+      creds.set(ref, { value: '{"access_token":"fixture"}' })
+      ctx.credentials.unset = async () => { throw new Error('fixture storage failure') }
+      assert.equal((await call('account.delete', { accountId: id })).ok, false)
+      assert.ok(ctx.accountPool.findAccount(id), 'failed credential removal must preserve the account')
+      assert.equal(creds.has(ref), true)
+      ctx.credentials.unset = unset
+      assert.equal((await call('account.delete', { accountId: id })).ok, true)
+      assert.equal(creds.has(ref), false)
+    } finally { ctx.credentials.unset = unset }
+    console.log('ok  storage deletion failure preserves the account for a safe retry')
+  }
   if (sourceMode) {
+    {
+      const { withCredentialWriteLock } = await import('../vendor/channel-pack/src/credential-write-lock.ts')
+      const store = {}, order = []
+      let release
+      const gate = new Promise(resolve => { release = resolve })
+      const first = withCredentialWriteLock(store, 'a', async () => { order.push('a1'); await gate })
+      const second = withCredentialWriteLock(store, 'a', async () => { order.push('a2') })
+      await withCredentialWriteLock(store, 'b', async () => { order.push('b') })
+      assert.deepEqual(order, ['a1', 'b'], 'different accounts remain independent')
+      release()
+      await Promise.all([first, second])
+      assert.deepEqual(order, ['a1', 'b', 'a2'])
+      await assert.rejects(withCredentialWriteLock(store, 'a', async () => { throw new Error('fixture failure') }))
+      await withCredentialWriteLock(store, 'a', async () => { order.push('after-error') })
+      assert.equal(order.at(-1), 'after-error', 'a failed write releases the lock')
+      console.log('ok  credential commits serialize per account without blocking other accounts')
+    }
+    {
+      const { readWithIdleTimeout } = await import('../vendor/channel-pack/src/sse.ts')
+      const controller = new AbortController()
+      const reason = new Error('fixture cancelled')
+      let cancelled = false
+      const stuckReader = { read: () => new Promise(() => {}), cancel: () => { cancelled = true; return new Promise(() => {}) } }
+      const outcome = readWithIdleTimeout(stuckReader, 10_000, 'fixture', controller.signal).then(() => 'success', error => error)
+      controller.abort(reason)
+      const observed = await Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve('stuck'), 100))])
+      assert.equal(observed, reason, 'abort releases an unresponsive stream promptly')
+      assert.equal(cancelled, true)
+      const timeout = readWithIdleTimeout(stuckReader, 10, 'fixture').then(() => 'success', error => error)
+      const timed = await Promise.race([timeout, new Promise(resolve => setTimeout(() => resolve('stuck'), 100))])
+      assert.equal(timed.code, 'TIMEOUT', 'idle timeout does not wait for a stuck cancellation')
+      console.log('ok  unresponsive SSE reads stop on cancellation or idle timeout')
+    }
+    await verifyRaccoonRestriction()
+    const { TraeAdapter } = await import('../vendor/channel-pack/src/trae-adapter.ts')
+    await verifyTraeRateLimitCooldowns(TraeAdapter)
+    await verifyTraeBillingAdapter(TraeAdapter)
     const { verifyGeminiManualRpc } = await import('./gemini-manual-rpc-test.mjs')
     await verifyGeminiManualRpc(call)
     const { verifyChannelCompatibility } = await import('./channel-compatibility-test.mjs')
     await verifyChannelCompatibility({ adapters, outletState, ctx })
     await verifySourceRegressions({ ctx, adapters, call, creds })
   }
+  await verifyTraeAccountRateLimits({ ctx, adapter: adapters.get('trae'), creds, outletState })
+  await verifyTraeMaxContextRpc({ ctx, call, scratch, adapters })
   await verifyChannelCreditsRpc({ ctx, call, creds, adapters, outletState })
+  await verifyMinimaxFailover({ ctx, adapters, creds })
   console.log('ok  实际渠道 RPC：七渠道仅账号池凭据即可查余额，ZCode 账号池回退及缺凭据反馈')
 
   // A failed browser callback must become a terminal, readable poll result.
@@ -305,23 +728,19 @@ try {
     visit(node.children)
   }
   visit(tree)
-  assert.equal(cards.length, 10)
+  assert.equal(cards.length, 11)
   for (const provider of ['opencode', 'unsupported-alpha', 'unsupported-beta']) assert.equal(cards.includes(provider), false)
   assert.deepEqual([...cards].sort(), [...adapters.keys()].sort(), 'UI and mounted account providers agree')
-  console.log('ok  actual channel page: 10 account cards, OpenCode and unsupported providers removed')
+  console.log('ok  actual channel page: 11 account cards, OpenCode and unsupported providers removed')
   await verifyChannelModelActions()
   await verifyChannelCreditsUi()
-  console.log('ok  共享渠道余额：十渠道能力、失败原因、重试、签到反馈和请求交错')
+  console.log('ok  共享渠道余额：十一渠道能力、失败原因、重试、签到反馈和请求交错')
   console.log('ok  共享渠道卡片：批量开关、单次请求、重复点击保护和失败恢复')
 
   // The retained OFM anonymous lane still enumerates and streams without any
   // account, independently of the disabled vendored OpenCode provider.
   if (!process.argv.includes('--channels-only')) {
-  globalThis.fetch = savedFetch
-  const { stubUpstream, chatFrames } = await import('./lib/fake-kernel.mjs')
-  const stub = await stubUpstream({ listing: ['mimo-v2.6-flash-free'], answer: () => ({ body: chatFrames('anonymous-ok') }) })
-  try {
-    process.env.OUR_FREE_MODEL_BASE = stub.base
+    globalThis.fetch = savedFetch
     const { FreeModelAdapter, ROUTE_MAIN } = await import('../src/adapter.js')
     const { buildCatalog } = await import('../src/catalog.js')
     const model = buildCatalog(['mimo-v2.6-flash-free'])[0]
@@ -340,8 +759,6 @@ try {
     })) chunks.push(chunk)
     assert.ok(JSON.stringify(chunks).includes('anonymous-ok'), 'anonymous response is delivered')
     console.log('ok  retained OFM anonymous lane: model listing and streaming with no account')
-  } finally {
-    await stub.close()
   }
   }
 } finally {
@@ -433,6 +850,573 @@ async function verifyLobsteraiSuspendedAccount() {
   console.log('ok  lobsterai #850: 200+流内停用判 suspended、不换号、恢复时刻可解析，普通文案不误判')
 }
 
+/**
+ * #1280：LobsterAI 签到失败必须保留上游原因，而不是只报「活动槽位查询失败」。
+ *
+ * 真实现场：slot 端点返回 HTTP 403 + `{code:40302, message:"账号暂时无法使用
+ * 相关服务，预计于 … 恢复…", data:{accountAccess:{state:"TEMP_RESTRICTED"}}}`。
+ * 旧实现只保留 `null` → `{kind:'failed', code:-1, message:'活动槽位查询失败'}`。
+ */
+async function verifyLobsteraiClaimFailureDetail() {
+  const { claimLobsteraiDailyCheckin } = await import('../vendor/channel-pack/src/lobsterai-credits.ts')
+  const { LOBSTERAI } = await import('../vendor/channel-pack/src/lobsterai-product.ts')
+  const credential = { access_token: 'fixture-token', refresh_token: 'fixture-refresh' }
+  const notice = '账号暂时无法使用相关服务，预计于 2026-12-16 12:19:11 (UTC+08:00) 恢复。'
+    + '请通过有道龙虾官方客户端或官网使用服务，勿通过第三方反向代理或插件转接、'
+    + '共享本账号的服务额度。再次出现异常使用可能导致永久停用。'
+  const jsonResponse = (status, body) => new Response(JSON.stringify(body), {
+    status, headers: { 'content-type': 'application/json' },
+  })
+
+  // 1) 真实复现形态：slot 返回 HTTP 403 + code 40302 + 临时风控停用文案。
+  const restricted = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, '2026.12.11', async () =>
+    jsonResponse(403, {
+      code: 40302,
+      message: notice,
+      data: { accountAccess: { state: 'TEMP_RESTRICTED', restrictedUntil: '2026-12-16T04:19:11.904Z' } },
+    }))
+  assert.equal(restricted.kind, 'failed')
+  assert.equal(restricted.code, 40302, '上游业务码要保留')
+  assert.match(restricted.message, /^活动槽位查询失败：/, '说明是哪一步失败')
+  assert.ok(restricted.message.includes(notice), '上游原文（含恢复时刻）完整保留')
+  assert.ok(!restricted.message.includes('凭据已失效'), '不能把 40302 误报成凭据失效')
+  assert.ok(restricted.message.includes('请勿连续重试'), '风控停用要提示不要连续重试')
+
+  assert.ok(restricted.message.includes('HTTP 403'), '最终展示仍须保留 HTTP 状态')
+
+  // 只有结构化的临时限制也要提示。时间仅用于展示，拒绝过期、超范围及非规范时间。
+  const resume = new Date(Date.now() + 24 * 3600_000).toISOString()
+  for (const until of [resume, new Date(Date.now() - 60_000).toISOString(),
+    new Date(Date.now() + 72 * 3600_000).toISOString(), '2026-02-31T03:12:00Z', 'tomorrow', 42, null]) {
+    const result = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, 'fixture', async () =>
+      jsonResponse(403, { code: 40302, message: '活动拒绝',
+        data: { accountAccess: { state: 'TEMP_RESTRICTED', restrictedUntil: until } } }))
+    assert.equal(result.kind, 'failed')
+    assert.equal(result.code, 40302)
+    assert.match(result.message, /活动拒绝.*请勿连续重试/)
+    if (until === resume) assert.ok(result.message.includes(resume))
+    else assert.doesNotMatch(result.message, /预计于/)
+  }
+
+  // 即使业务码为 0，HTTP 失败也不能继续到下一步或显示领取成功。
+  const stages = [
+    { slotState: 'available', activity: { activityCode: 'daily', configRevision: 3 } },
+    { state: { claimedToday: false }, actions: ['check_in'] },
+    { result: { creditsGranted: 100 } },
+  ]
+  for (let stop = 0; stop < stages.length; stop++) {
+    let step = 0
+    const result = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, 'fixture', async () => {
+      const rejected = step === stop
+      return jsonResponse(rejected ? 503 : 200, { code: 0, message: '服务暂不可用', data: stages[step++] })
+    })
+    assert.equal(step, stop + 1)
+    assert.equal(result.kind, 'failed')
+    assert.match(result.message, /服务暂不可用.*HTTP 503/)
+  }
+
+  // 2) 上下文查询失败也保留上游原因（slot 正常）。
+  let calls = 0
+  const contextFailed = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, '2026.12.11', async () => {
+    calls++
+    if (calls === 1) {
+      return jsonResponse(200, {
+        code: 0,
+        data: { slotState: 'available', activity: { activityCode: 'daily', configRevision: 3 } },
+      })
+    }
+    return jsonResponse(200, { code: 50001, message: '活动上下文暂不可用', data: null })
+  })
+  assert.equal(contextFailed.kind, 'failed')
+  assert.equal(contextFailed.code, 50001)
+  assert.match(contextFailed.message, /^活动上下文查询失败：/)
+  assert.ok(contextFailed.message.includes('活动上下文暂不可用'))
+
+  // 3) 网络异常保留原始错误消息，不折成统一空话。
+  const networkFailed = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, '2026.12.11', async () => {
+    throw new Error('fixture socket hang up')
+  })
+  assert.equal(networkFailed.kind, 'failed')
+  assert.ok(networkFailed.message.includes('fixture socket hang up'))
+
+  // 4) 成功路径不回归：slot → context → check_in。
+  const claimed = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, '2026.12.11', async (url, init) => {
+    if (String(url).includes('/context')) {
+      return jsonResponse(200, { code: 0, data: { state: { claimedToday: false }, actions: ['check_in'] } })
+    }
+    if (init?.method === 'POST') {
+      return jsonResponse(200, { code: 0, data: { result: { creditsGranted: 100 } } })
+    }
+    return jsonResponse(200, {
+      code: 0,
+      data: { slotState: 'available', activity: { activityCode: 'daily', configRevision: 3 } },
+    })
+  })
+  assert.equal(claimed.kind, 'claimed')
+  assert.equal(claimed.credit, 100)
+
+  // 5) 403 非 JSON 不再武断写成「凭据已失效」。
+  const nonJson = await claimLobsteraiDailyCheckin(credential, LOBSTERAI, '2026.12.11', async () =>
+    new Response('<html>blocked</html>', { status: 403, headers: { 'content-type': 'text/html' } }))
+  assert.equal(nonJson.kind, 'failed')
+  assert.ok(!nonJson.message.includes('凭据已失效'), '403 非 JSON 不判成凭据失效')
+  assert.ok(nonJson.message.includes('HTTP 403'))
+
+  console.log('ok  #1280 lobsterai 签到失败保留上游状态/业务码/原文，40302 风控停用带恢复时刻与勿重试提示')
+}
+
+/**
+ * #1169：TRAE 对话端点使用 15 位数字设备号与 64 位 hex 机器码。
+ * 登录生成的 32 位 hex 会被拒，表现为 HTTP 200 + SSE `code 4011`（文案是限流）。
+ * 对话与模型列表请求改用签到同款的 uid 派生设备号。
+ */
+async function verifyTraeChatDeviceId() {
+  const trae = await import('../vendor/channel-pack/src/trae.ts')
+  const { TRAE } = await import('../vendor/channel-pack/src/trae-product.ts')
+  const credential = (uid, deviceId, machineId = '0123456789abcdef0123456789abcdef') => ({
+    access_token: 'fixture-token', refresh_token: 'fixture-refresh', uid,
+    machine_id: machineId, device_id: deviceId,
+  })
+  const chatId = (cred, stream = true) => trae.traeSOLOHeaders(cred, TRAE, stream)['X-Device-Id']
+  const loginId = trae.generateDeviceId()
+  assert.match(loginId, /^[0-9a-f]{32}$/, '登录生成的 device_id 是 32 位 hex')
+  const a = credential('7300000000000000001', loginId)
+  for (const stream of [true, false]) {
+    assert.match(chatId(a, stream), /^\d{15}$/, `#1169 ${stream ? '对话' : '模型列表'}请求不再发送 32 位 hex`)
+    assert.equal(chatId(a, stream), trae.traeCheckinHeaders(a, TRAE, a.uid)['X-Device-Id'], '对话与签到共用同一设备号')
+  }
+  assert.equal(chatId(credential(a.uid, trae.generateDeviceId())), chatId(a), '同一账号重新登录后设备号不变')
+  assert.notEqual(chatId(credential('7300000000000000002', loginId)), chatId(a), '不同账号的设备号不同')
+  assert.match(chatId(credential(a.uid, '')), /^\d{15}$/, '缺 device_id 时同样派生')
+  assert.equal(chatId(credential(a.uid, '012345678901234')), '012345678901234', '已是 15 位数字的设备号原样保留')
+  assert.match(chatId(credential(a.uid, '1234567890123456')), /^\d{15}$/, '16 位数字不在安全区，改用派生值')
+  assert.match(chatId(credential('', loginId)), /^\d{15}$/, '缺 uid 时仍从持久化身份派生合法设备号')
+  const machine = trae.traeChatMachineId(a)
+  for (const [deviceId, machineId] of [['', ''], ['1234567890123456', 'a'.repeat(32)], ['a'.repeat(32), 'legacy-machine'], ['9', undefined], [undefined, null]]) {
+    const old = credential(a.uid, deviceId, machineId)
+    const before = structuredClone(old)
+    for (const stream of [true, false]) {
+      const headers = trae.traeSOLOHeaders(old, TRAE, stream)
+      assert.match(headers['X-Device-Id'], /^\d{15}$/)
+      assert.match(headers['X-Machine-Id'], /^[0-9a-f]{64}$/)
+      assert.equal(headers['X-Device-Id'], chatId(a), '同一账号的不同旧设备号归一化为同一值')
+      assert.equal(headers['X-Machine-Id'], machine, '同一账号的不同旧机器码归一化为同一值')
+      assert.equal(trae.traeSOLOHeaders(old, TRAE, stream)['X-Machine-Id'], machine, '重复请求身份稳定')
+    }
+    assert.deepEqual(old, before, '签名不改写 ExchangeToken 和签到使用的原始身份')
+  }
+  assert.notEqual(trae.traeChatMachineId(credential('7300000000000000002', loginId)), machine, '机器码按账号隔离')
+  assert.equal(trae.traeChatMachineId({ ...a, access_token: 'renewed', refresh_token: 'renewed-refresh' }), machine, '轮换 token 不改变机器码')
+  assert.equal(trae.traeChatMachineId(credential(a.uid, '', 'A'.repeat(64))), 'a'.repeat(64), '已有 64 hex 只归一化大小写')
+  assert.match(trae.traeSOLOHeaders(a, TRAE, true, 1)['X-Machine-Id'], /^[0-9a-f]{64}$/, '显式机器码轮换仍满足 64 hex')
+  assert.equal(trae.traeUgHeaders(a, TRAE)['X-Device-Id'], loginId, '签到积分原始设备号不变')
+  assert.equal(trae.applyTraeRefresh(a, { accessToken: 'renewed', refreshToken: 'renewed-refresh', tokenExpireAt: 0, tokenExpireDuration: 60 }).machine_id, a.machine_id, '续期仍保留原始机器码')
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--source', '--trae-identity-child'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
+  assert.equal(child.status, 0, child.stderr)
+  assert.deepEqual(JSON.parse(child.stdout), [chatId(a), machine], '跨进程恢复后设备号与机器码稳定')
+  console.log('ok  #1169/#1178/#1182 trae: chat/models 发送稳定 15 位设备号与 64 hex 机器码，空值归一化、账号隔离及原始身份保留')
+}
+
+/**
+ * #1296：TRAe 的 tools.parameters 只序列化 object，标量原样发出被上游 4001。
+ *
+ * Trae 要求 parameters 是 string：object/array 都要 JSON 化，数组作为 schema
+ * 本身无意义（宁可丢工具也不发一个"合法 JSON 但错误语义"的 schema），
+ * 非数组 tools 直接删除。content 的不变量（数组 of blocks）在这里显式化。
+ */
+async function verifyTraeRequestShape() {
+  const { transformToSOLOBody } = await import('../vendor/channel-pack/src/trae.ts')
+  const tool = parameters => ({ tools: [{ type: 'function', function: { name: 'read', parameters } }] })
+  const params = value => transformToSOLOBody(tool(value)).tools?.[0]?.function?.parameters
+  assert.equal(params({ type: 'object', properties: {} }), '{"type":"object","properties":{}}', 'object 序列化')
+  assert.equal(transformToSOLOBody({ ...tool([]), tool_choice: 'required' }).tool_choice, undefined)
+  assert.equal(transformToSOLOBody({ tools: [{ function: null }] }).tools, undefined)
+  const mixed = [...tool([]).tools, { type: 'function', function: { name: 'write', parameters: {} } }]
+  assert.equal(transformToSOLOBody({ tools: mixed, tool_choice: 'read' }).tool_choice, undefined)
+  assert.equal(transformToSOLOBody({ tools: mixed, tool_choice: 'write' }).tool_choice, 'write')
+  assert.equal(params(5), '5', '标量数字必须序列化，不能原样发')
+  assert.equal(params(true), 'true', '标量布尔必须序列化')
+  assert.equal(params('{"a":1}'), '{"a":1}', '已是字符串则不动')
+  assert.equal(params(null), null, 'null 保持（Go 零值可接受）')
+  assert.equal(params(undefined), undefined, '缺省保持')
+  assert.equal(transformToSOLOBody(tool([{ type: 'object' }])).tools, undefined, '数组 schema 丢弃工具，而不是发出去')
+  assert.equal(transformToSOLOBody({ tools: 'not-an-array' }).tools, undefined, '非数组 tools 删除')
+  assert.equal(transformToSOLOBody({ tools: [{ type: 'function' }, { type: 'function', function: { name: 'x', parameters: {} } }] }).tools.length, 1, '无 function 的工具丢弃')
+  // content 不变量：数组 of blocks，字符串块显式成 {type:'text'}
+  const content = transformToSOLOBody({ messages: [
+    { role: 'user', content: 'hi' },
+    { role: 'user', content: ['hi', { type: 'text', text: 'there' }] },
+    { role: 'user', content: { type: 'text', text: 'obj' } },
+  ] }).messages.map(m => m.content)
+  assert.deepEqual(content[0], [{ type: 'text', text: 'hi' }])
+  assert.deepEqual(content[1], [{ type: 'text', text: 'hi' }, { type: 'text', text: 'there' }])
+  assert.deepEqual(content[2], [{ type: 'text', text: 'obj' }])
+  console.log('ok  #1296 trae: parameters 标量也序列化、数组 schema 丢工具、非数组 tools 删除、content 恒为块数组')
+}
+
+/**
+ * #1460：TRAE 目录/签到/对话请求对照官方 TRAE CN 1.107.1 / appVersion 3.4.38。
+ *
+ * 同机抓包的关键事实：目录发 11 个 function 到 api5-normal、`access_type: 1`、
+ * 不带 `show_custom_model`；签到 status 带 29 个 Market/VSCode/设备/TTNet 头与
+ * `req_source: 1`；版本身份统一为 3.4.38 / 20261124，UA 为 TraeClient/TTNet。
+ *
+ * 这些断言在「把实现改回旧头集 / 22 个 function / access_type 0 /
+ * show_custom_model / req_source 2」时立刻失败。
+ */
+async function verifyTraeHeaderAlignment() {
+  const trae = await import('../vendor/channel-pack/src/trae.ts')
+  const { TRAE, TRAE_CATALOG_HOST } = await import('../vendor/channel-pack/src/trae-product.ts')
+  const credential = {
+    access_token: 'fixture-token', refresh_token: 'fixture-refresh', uid: '7300000000000000001',
+    machine_id: 'a'.repeat(64), device_id: '0'.repeat(32),
+  }
+
+  // ── 目录：官方 host / 11 个 function / access_type 1 / 无 show_custom_model ──
+  assert.equal(TRAE.catalogHost, TRAE_CATALOG_HOST, '目录默认发往 3.4.38 抓包的 api5-normal')
+  assert.equal(TRAE.agentHost, 'https://trae-api-cn.mchost.guru', '旧域名保留为对话/回退入口')
+  assert.deepEqual(trae.TRAE_CATALOG_FUNCTIONS, [
+    'personal_assistant', 'assistant', 'solo_agent', 'solo_agent_lite',
+    'solo_coder', 'solo_agent_remote', 'solo_work_lite', 'solo_work_remote',
+    'solo_design_lite', 'solo_design_remote', 'builder',
+  ], '目录 functions 必须是 3.4.38 抓包的 11 个且顺序一致')
+  assert.equal(trae.TRAE_CATALOG_ACCESS_TYPE, 1, '官方目录 access_type 为 1')
+  const catalogBody = trae.traeCatalogRequestBody()
+  assert.deepEqual(catalogBody, {
+    functions: trae.TRAE_CATALOG_FUNCTIONS,
+    agent_type: '',
+    current_config_info: { config_name: '', is_custom_model: false },
+    mode_type: 0,
+    access_type: 1,
+    ab_force_vids: '',
+    ab_autotest_advanced_mode: 0,
+  }, '目录请求体必须与 3.4.38 抓包逐字段一致')
+  assert.equal('show_custom_model' in catalogBody, false, '3.4.38 目录请求没有 show_custom_model')
+  assert.equal(
+    JSON.stringify(catalogBody),
+    '{"functions":["personal_assistant","assistant","solo_agent","solo_agent_lite","solo_coder","solo_agent_remote","solo_work_lite","solo_work_remote","solo_design_lite","solo_design_remote","builder"],"agent_type":"","current_config_info":{"config_name":"","is_custom_model":false},"mode_type":0,"access_type":1,"ab_force_vids":"","ab_autotest_advanced_mode":0}',
+    '目录请求的线上字节必须与抓包同序同值',
+  )
+  assert.deepEqual(trae.traeCatalogHosts(TRAE), [TRAE_CATALOG_HOST, TRAE.agentHost],
+    '目录域名候选：api5-normal 优先，旧域名只作回退')
+
+  // ── 签到：官方 29 个头 + Market/VSCode + TTNet ────────────────────────
+  const expectedCheckinKeys = [
+    'Accept-Encoding', 'Accept-Language', 'App-Version', 'Authorization',
+    'Content-Type', 'Package-Type', 'Sec-Fetch-Dest', 'Sec-Fetch-Mode',
+    'Sec-Fetch-Site', 'User-Agent', 'Vscode-Sessionid', 'X-App-Version',
+    'X-Device-Brand', 'X-Device-Cpu', 'X-Device-Id', 'X-Device-Type',
+    'X-Helios', 'X-Lgw-Req-Sdk-Type', 'X-Lscbd-Aid', 'X-Lscbd-Platform',
+    'X-Machine-Id', 'X-Market-Client-Id', 'X-Market-User-Id', 'X-Medusa',
+    'X-Neptune', 'X-OS-Version', 'X-Request-Id', 'X-Tt-Trace-Id',
+    'X-User-Region',
+  ].sort()
+  for (const uid of [credential.uid, '', '7300000000000000002']) {
+    const headers = trae.traeCheckinHeaders(credential, TRAE, uid)
+    assert.deepEqual(Object.keys(headers).sort(), expectedCheckinKeys, '签到头必须是 3.4.38 抓包的那 29 个（少了/多了都会红）')
+  }
+  const checkinHeaders = trae.traeCheckinHeaders(credential, TRAE, credential.uid)
+  assert.equal(checkinHeaders.Authorization, 'Cloud-IDE-JWT fixture-token', 'Authorization 仍是 Cloud-IDE-JWT 形式')
+  assert.match(checkinHeaders['X-Device-Id'], /^\d{15}$/, 'X-Device-Id 仍是 15 位派生数字')
+  assert.match(checkinHeaders['X-Machine-Id'], /^[0-9a-f]{64}$/, 'X-Machine-Id 是稳定 64 hex')
+  assert.equal(checkinHeaders['X-Machine-Id'], trae.traeChatMachineId(credential), '签到与对话共用同一机器码')
+  assert.match(checkinHeaders['Vscode-Sessionid'], /^[0-9a-f]{64}$/, 'vscode-sessionid 是 64 hex')
+  assert.notEqual(trae.traeCheckinHeaders(credential, TRAE, '7300000000000000002')['Vscode-Sessionid'],
+    checkinHeaders['Vscode-Sessionid'], 'vscode-sessionid 按账号隔离')
+  assert.equal(checkinHeaders['X-Market-Client-Id'], 'VSCode 1.107.1', 'x-market-client-id 用官方 VSCode 版本')
+  assert.match(checkinHeaders['X-Market-User-Id'], /^[0-9a-f-]{36}$/, 'x-market-user-id 是稳定 UUID 形态')
+  assert.equal(checkinHeaders['X-Market-User-Id'], trae.traeMarketUserId(credential.uid), 'x-market-user-id 按账号稳定派生')
+  assert.equal(checkinHeaders['Accept-Language'], 'zh-CN', 'accept-language 为 zh-CN')
+  assert.equal(checkinHeaders['User-Agent'], 'VSCode 1.107.1 (Trae CN)', '签到 UA 用官方 VSCode 形态')
+  assert.equal(checkinHeaders['X-App-Version'], '3.4.38', '签到 x-app-version 为 3.4.38')
+  assert.equal(checkinHeaders['App-Version'], '3.4.38', '签到 app-version 为 3.4.38')
+  assert.equal(checkinHeaders['Package-Type'], 'stable_cn', '签到 package-type 为 stable_cn')
+  assert.equal(checkinHeaders['X-User-Region'], 'CN', '签到 x-user-region 为 CN')
+  assert.match(checkinHeaders['X-Request-Id'], /^[0-9a-f-]{36}$/, '签到 x-request-id 是裸 uuid（无 req_ 前缀）')
+  assert.equal(checkinHeaders['X-Lgw-Req-Sdk-Type'], '3', '签到 x-lgw-req-sdk-type 为 3')
+  assert.equal(checkinHeaders['X-Lscbd-Aid'], '787976', '签到 x-lscbd-aid 为 787976')
+  assert.equal(checkinHeaders['X-Lscbd-Platform'], 'windows', '签到 x-lscbd-platform 为 windows')
+  assert.equal(checkinHeaders['X-Device-Brand'], TRAE.deviceBrand, 'x-device-brand 取产品设备品牌')
+  assert.equal(checkinHeaders['X-Device-Cpu'], TRAE.deviceCpu, 'x-device-cpu 取产品 CPU')
+  assert.equal(checkinHeaders['X-Device-Type'], TRAE.deviceType, 'x-device-type 取产品设备类型')
+  assert.equal(checkinHeaders['X-OS-Version'], TRAE.osVersion, 'x-os-version 取产品系统版本')
+  for (const trace of ['X-Tt-Trace-Id', 'X-Helios', 'X-Medusa', 'X-Neptune']) {
+    assert.ok(checkinHeaders[trace]?.length > 0, `签到带 TTNet 头 ${trace}`)
+  }
+  assert.equal(checkinHeaders['X-Cloudide-Token'], undefined, '签到仍不发第三份 token')
+  assert.equal(checkinHeaders['X-Uid'], undefined, '签到仍不发 X-Uid')
+
+  // ── chat / 目录：3.4.38 身份 + TTNet + req_ request id ─────────────────
+  for (const stream of [true, false]) {
+    const headers = trae.traeSOLOHeaders(credential, TRAE, stream)
+    assert.equal(headers['X-Cloudide-Token'], undefined, 'chat 不再发客户端没有的 X-Cloudide-Token')
+    assert.equal(headers['X-Uid'], undefined, 'chat 不再发客户端没有的 X-Uid')
+    assert.equal(headers['User-Agent'], 'TraeClient/TTNet', '目录/对话 UA 是 TraeClient/TTNet')
+    assert.equal(headers['X-App-Version'], '3.4.38', 'chat x-app-version 为 3.4.38（不再是 default）')
+    assert.equal(headers['App-Version'], '3.4.38', 'chat app-version 为 3.4.38')
+    assert.equal(headers['X-Ide-Version'], '3.4.38', 'chat x-ide-version 为 3.4.38')
+    assert.equal(headers['X-Device-Cpu'], TRAE.deviceCpu, 'chat 带 X-Device-Cpu')
+    assert.equal(headers['X-Plugin-Channel'], 'icube-ai', 'chat 保留 X-Plugin-Channel')
+    assert.equal(headers['X-User-Region'], 'CN', 'chat 带 X-User-Region')
+    assert.match(headers['X-Request-ID'], /^req_[0-9a-f-]{36}$/, '目录/chat 的 X-Request-ID 是 req_<uuid>')
+    assert.equal(headers['X-Device-Type'], TRAE.deviceType, 'chat 设备类型取产品字段')
+    assert.equal(headers['X-Ide-Version-Code'], '20261124', 'X-Ide-Version-Code 为 20261124')
+    assert.equal(headers['X-App-Version-Code'], '20261124', 'X-App-Version-Code 为 20261124')
+    assert.equal(headers['Package-Type'], 'stable_cn', 'chat package-type 为 stable_cn')
+    assert.equal(headers['X-Bridge-Transport'], 'aha', 'chat x-bridge-transport 为 aha')
+    assert.equal(headers['X-Harness'], '1', 'chat x-harness 为 1')
+    assert.equal(headers['X-Agent-Host-Type'], '0', 'chat x-agent-host-type 为 0')
+    assert.equal(headers['X-Lgw-Req-Sdk-Type'], '3', 'chat x-lgw-req-sdk-type 为 3')
+    assert.equal(headers['X-Lscbd-Aid'], '787976', 'chat x-lscbd-aid 为 787976')
+    assert.equal(headers['X-Lscbd-Platform'], 'windows', 'chat x-lscbd-platform 为 windows')
+    assert.match(headers['Accept-Encoding'], /gzip/, 'chat 带 accept-encoding')
+    assert.match(headers.Referer, /batch_get_detail_param|trae\.cn/, 'chat 带 referer')
+    for (const trace of ['X-Tt-Trace-Id', 'Traceparent', 'X-Custom-Trace-Id', 'X-Flow-Traceparent', 'X-Helios', 'X-Medusa', 'X-Neptune']) {
+      assert.ok(headers[trace]?.length > 0, `chat 带 TTNet 追踪头 ${trace}`)
+    }
+    for (const fetchHeader of ['Sec-Fetch-Dest', 'Sec-Fetch-Mode', 'Sec-Fetch-Site']) {
+      assert.ok(headers[fetchHeader]?.length > 0, `chat 带 ${fetchHeader}`)
+    }
+  }
+  const catalogHeaders = trae.traeSOLOHeaders(credential, TRAE, false, 0, trae.TRAE_CATALOG_REFERER)
+  assert.equal(catalogHeaders.Referer, 'https://trae-api-cn.mchost.guru/api/ide/v1/batch_get_detail_param',
+    '目录 referer 用抓包值')
+
+  // ── req_source：官方 3.4.38 取 1，status/claim 都带 ──────────────────
+  assert.equal(trae.TRAE_REQ_SOURCE, 1, '官方 3.4.38 的 req_source 取 1')
+  const { claimTraeDailyCheckin, fetchTraeCheckinStatus, fetchTraeCreditBalance } = await import('../vendor/channel-pack/src/trae-credits.ts')
+  const seen = []
+  const fetcher = async (url, init) => {
+    seen.push({ url: String(url), body: init?.body, headers: init?.headers })
+    return new Response(JSON.stringify({ code: 0, checked_in: false, credits: 0, enable: true }), { status: 200 })
+  }
+  await fetchTraeCheckinStatus(credential, TRAE, fetcher)
+  assert.equal(seen.length, 1, 'status 只发一次请求')
+  assert.equal(seen[0].url, 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/status', 'status 发往官方 api.trae.cn')
+  assert.equal(seen[0].body, JSON.stringify({ req_source: 1 }), 'status body 带 req_source: 1')
+  assert.equal(seen[0].headers['X-Device-Id'], checkinHeaders['X-Device-Id'], 'status 实际发出的设备号与头构造函数一致')
+  const usageSeen = []
+  await fetchTraeCreditBalance(credential, TRAE, async (url, init) => {
+    usageSeen.push({ url: String(url), body: init?.body })
+    return Response.json({ user_entitlement_pack_list: [] })
+  })
+  assert.equal(usageSeen[0].url, 'https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage', 'usage 发往官方 api.trae.cn')
+  assert.equal(usageSeen[0].body, JSON.stringify({ require_usage: true, req_source: 1 }), 'usage body 是 require_usage:true + req_source:1')
+  const claimSeen = []
+  await claimTraeDailyCheckin(credential, TRAE, async (url, init) => {
+    claimSeen.push({ url: String(url), body: init?.body })
+    return Response.json({ code: 0 }, { status: 400 })
+  })
+  assert.equal(claimSeen[0].url, 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim', 'claim 发往官方 api.trae.cn')
+  assert.equal(claimSeen[0].body, JSON.stringify({ req_source: 1 }), 'claim body 带 req_source: 1')
+  console.log('ok  #1460 trae: 目录 host/11 functions/access_type 1、签到 29 头与 req_source 1、chat 3.4.38 身份与 TTNet 头')
+}
+
+/**
+ * #1460：目录域名可配置，且只在网络异常/5xx 时回退旧域名。
+ *
+ * 新域名 `api5-normal` 是 3.4.38 抓包值；旧 `trae-api-cn` 保留为回退，
+ * 避免新域名在部分网络不可达时让既有用户完全没有目录。4xx（凭据失效）
+ * 不得回退，否则会把真实登录问题掩盖成一次成功。
+ */
+async function verifyTraeCatalogHostFallback() {
+  const { TraeAuth } = await import('../vendor/channel-pack/src/trae-auth.ts')
+  const trae = await import('../vendor/channel-pack/src/trae.ts')
+  const { TRAE, TRAE_CATALOG_HOST } = await import('../vendor/channel-pack/src/trae-product.ts')
+  const credential = {
+    access_token: 'fixture-token', refresh_token: '', uid: '7300000000000000001',
+    machine_id: 'a'.repeat(64), device_id: '0'.repeat(32),
+  }
+  const requests = []
+  let primaryStatus = 503
+  const makeAuth = () => new TraeAuth({
+    provide() {},
+    logger: { warn() {} },
+    credentials: { resolve: async () => ({ value: JSON.stringify(credential) }) },
+  }, {
+    product: { ...TRAE, catalogHost: TRAE_CATALOG_HOST },
+    fetcher: async (url, init) => {
+      requests.push({ url: String(url), body: init?.body, headers: new Headers(init?.headers) })
+      if (String(url).startsWith(TRAE_CATALOG_HOST)) {
+        if (primaryStatus === 0) throw new Error('fixture network down')
+        return new Response('fixture edge failure', { status: primaryStatus })
+      }
+      return Response.json({ function_configs: [{ function: 'solo_agent', config_info_list: [{
+        config_name: 'glm-5', config_switch: true, usage: 'chat_completion',
+        context_window_tokens: { dev: 200_000 },
+        display_config: { display_name: 'GLM-5', is_custom_model: false, max_mode: false },
+      }] }] })
+    },
+  })
+  const auth = makeAuth()
+  try {
+    const models = await auth.fetchModels()
+    assert.deepEqual(models.map(row => row.id), ['glm-5'], '5xx 后回退旧域名仍拿到目录')
+    assert.deepEqual(requests.map(row => row.url), [
+      `${TRAE_CATALOG_HOST}/api/ide/v1/batch_get_detail_param`,
+      `${TRAE.agentHost}/api/ide/v1/batch_get_detail_param`,
+    ], 'api5-normal 5xx 后只回退一次旧域名')
+    const first = requests[0]
+    assert.deepEqual(JSON.parse(first.body), trae.traeCatalogRequestBody(), '回退前发出的目录请求体也是官方 3.4.38 形态')
+    assert.equal(first.headers.get('x-app-version'), '3.4.38', '目录 x-app-version 为 3.4.38')
+    assert.equal(first.headers.get('user-agent'), 'TraeClient/TTNet', '目录 UA 为 TraeClient/TTNet')
+    assert.match(first.headers.get('x-request-id'), /^req_[0-9a-f-]{36}$/, '目录 X-Request-ID 是 req_<uuid>')
+
+    requests.length = 0
+    primaryStatus = 0
+    const networkAuth = makeAuth()
+    try {
+      assert.deepEqual((await networkAuth.fetchModels()).map(row => row.id), ['glm-5'], '网络异常后回退旧域名')
+      assert.equal(requests.length, 2, '网络异常只回退一次')
+    } finally { networkAuth.stop() }
+
+    requests.length = 0
+    primaryStatus = 401
+    const denied = makeAuth()
+    try {
+      assert.deepEqual(await denied.fetchModels(), [], '4xx 不返回目录')
+      assert.equal(requests.length, 1, '4xx（凭据失效）不换域名掩盖真实原因')
+    } finally { denied.stop() }
+  } finally { auth.stop() }
+  console.log('ok  #1460 trae: 目录优先 api5-normal，网络/5xx 回退 trae-api-cn 一次，4xx 不回退')
+}
+
+/**
+ * #1458：HTTP 444 是上游边缘节点拒绝，不是登录失效。
+ *
+ * 预检必须返回明确失败（而不是让领取在“状态未知”时继续发一次请求），
+ * 冷却有限且不触发自动重试/换号。错误文案要让用户知道这是边缘/风控层，
+ * 而不是笼统的“签到请求未成功”。
+ */
+async function verifyTraeEdgeBlocked() {
+  const {
+    TRAE_EDGE_BLOCKED_COOLDOWN_SECS, claimTraeDailyCheckin,
+    classifyTraeCheckinError, precheckTraeCheckin,
+  } = await import('../vendor/channel-pack/src/trae-credits.ts')
+  const {
+    classifyTraeError, recordsTraeRateLimit, shouldRotateTraeAccount,
+  } = await import('../vendor/channel-pack/src/trae-errors.ts')
+  const { TRAE } = await import('../vendor/channel-pack/src/trae-product.ts')
+  const credential = {
+    access_token: 'fixture-token', refresh_token: '', uid: '7300000000000000001',
+    machine_id: 'a'.repeat(64), device_id: '0'.repeat(32),
+  }
+
+  assert.deepEqual(classifyTraeCheckinError(444, undefined, ''), { type: 'EdgeBlocked', cooldownSecs: 300 },
+    '签到 444 必须单独分类为 EdgeBlocked，冷却 300 秒')
+  assert.equal(TRAE_EDGE_BLOCKED_COOLDOWN_SECS, 300, '边缘拒绝的冷却是有界值')
+  assert.equal(classifyTraeError(444, ''), 'edge-blocked', '共享错误分类也识别 444')
+  assert.equal(classifyTraeError(200, 'HTTP 444'), 'edge-blocked', '流内 HTTP 444 文案同样识别')
+  assert.equal(shouldRotateTraeAccount('edge-blocked'), false, '边缘拒绝不换号（换号不能改变出口判定）')
+  assert.equal(recordsTraeRateLimit('edge-blocked'), false, '边缘拒绝不写模型限流标记')
+
+  let precheckCalls = 0
+  const precheck = await precheckTraeCheckin(credential, TRAE, async () => {
+    precheckCalls += 1
+    return new Response('', { status: 444 })
+  })
+  assert.equal(precheckCalls, 1, '预检 444 不自动重试')
+  assert.equal(precheck.kind, 'failed')
+  assert.equal(precheck.errorType, 'EdgeBlocked')
+  assert.equal(precheck.cooldownSecs, 300)
+  assert.match(precheck.message, /上游边缘节点拒绝/, '文案明确说明是边缘节点拒绝')
+  assert.match(precheck.message, /不是登录失效/, '文案不能误报成登录失效')
+  assert.match(precheck.message, /HTTP 444/, '文案保留 HTTP 444 事实')
+  assert.doesNotMatch(precheck.message, /签到认证被拒/, '444 不能复用签到认证被拒文案')
+
+  let claimCalls = 0
+  const claim = await claimTraeDailyCheckin(credential, TRAE, async () => {
+    claimCalls += 1
+    return new Response('', { status: 444 })
+  })
+  assert.equal(claimCalls, 1, '领取 444 只发一次请求，不自动重试')
+  assert.equal(claim.kind, 'failed')
+  assert.equal(claim.errorType, 'EdgeBlocked')
+  assert.equal(claim.cooldownSecs, 300)
+  assert.match(claim.message, /不是登录失效/)
+  console.log('ok  #1458 trae: HTTP 444 分类为 EdgeBlocked、300 秒有界冷却、预检返回明确失败且不自动重试')
+}
+
+/**
+ * TRAE 的**模型名**必须是上游 `config_name`，不能是 `display_name`。
+ *
+ * 两个缺陷会互相掩盖，所以这里把两者一起钉住：
+ *
+ * 1. **版本码选名册** —— 上游按 `X-Ide-Version-Code` 的数值返回不同的模型
+ *    名册。`20260811` → 118 个唯一 `config_name`；`20261124` → 126 个，多出
+ *    `deepseek-v4.1-flash-350K/400K/450K/500K`、`Kuka-T`、`glm-5.3_advisor`、
+ *    `search_agent_dpsk_v4.1_flash`、`seed-code-20b-1210`，且旧值独有的是
+ *    **严格子集**（升级安全）。
+ *
+ * 2. **兜底表的 id 会当 `config_name` 发出去** —— 上游名册里
+ *    `deepseek-v4.1-flash` 的 `display_name` 是 `DeepSeek-V4.1-Flash`，但
+ *    `config_name` 才是前者。写成显示名时上游回答
+ *    `4001 config item is empty for config opt: {..., "ConfigName":
+ *    "DeepSeek-V4.1-Flash", ...}` —— 看着像「模型不被支持」，实际是「名字写错」。
+ *
+ * 失败链：目录请求非 2xx → `fetchModels()` 返回 undefined → 适配器回退
+ * 静态兜底表 → 兜底表的 id 又是显示名 → 表现为「模型不可用」而不是
+ * 「目录拉取失败」，排查方向被完全带偏。
+ */
+async function verifyTraeModelConfigNames() {
+  const { TRAE } = await import('../vendor/channel-pack/src/trae-product.ts')
+
+  // ── 版本码：必须是上游给全量名册的那个 ──────────────────────────────────
+  assert.equal(
+    TRAE.ideVersionCode,
+    '20261124',
+    '版本码必须是 20261124：上游按它选名册，20260811 会少 8 个 config（含 deepseek-v4.1-flash-350K/400K/450K/500K、Kuka-T、glm-5.3_advisor）',
+  )
+
+  // ── 兜底表的 id 必须是上游 config_name ─────────────────────────────────
+  const fallbackIds = new Set(TRAE.fallbackModels.map(model => model.id))
+
+  // 这些 id 曾经是**显示名**，上游名册里没有 → 4001 config item is empty。
+  for (const displayName of ['DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017', 'kimi-k3.1-highspeed']) {
+    assert.equal(
+      fallbackIds.has(displayName),
+      false,
+      `兜底表不得再含显示名 ${displayName}：它是 display_name，不是上游 config_name，发出去会得到 4001 config item is empty`,
+    )
+  }
+  // 上游已下架的 config 留着只会让「测试」命中一个必然失败的模型。
+  assert.equal(fallbackIds.has('step-5'), false, '上游已下架 step-5（只剩 step-5-preview），兜底表不应再列它')
+
+  // 修正后的 id 必须真的在上游名册里（2026-12-22 实测的 solo_agent 名册）。
+  for (const id of ['deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash', 'kimi-k3.1-pro-highspeed']) {
+    assert.equal(fallbackIds.has(id), true, `兜底表应含上游真 config_name ${id}`)
+  }
+
+  // 显示名保持不变 —— 模型卡上看到的名字不该因为修了 id 而改变。
+  const byId = new Map(TRAE.fallbackModels.map(model => [model.id, model]))
+  assert.equal(byId.get('deepseek-v4.1-flash-1214').name, 'DeepSeek-V4.1-Flash-1214', '1214 的显示名不变')
+  assert.equal(byId.get('deepseek-v4.1-flash').name, 'DeepSeek-V4.1-Flash', 'flash 的显示名不变')
+  assert.equal(byId.get('kimi-k3.1-pro-highspeed').name, 'Kimi-K3.1-Highspeed', 'Kimi 显示名不变')
+
+  // ── 请求头：同一个头名不能同时用大小写两种拼写 ──────────────────────────
+  // 两种都发会让上游对**整个目录请求**回答 HTTP 400 + 空 body，插件读成
+  // 「远端目录是空的」并静默回退兜底表 —— 于是上面的错误 id 被真正用上。
+  const { traeSOLOHeaders } = await import('../vendor/channel-pack/src/trae.ts')
+  const credential = {
+    access_token: 'fixture-token', refresh_token: 'fixture-refresh', uid: '7300000000000000001',
+    machine_id: 'a'.repeat(64), device_id: '0'.repeat(32),
+  }
+  const headers = traeSOLOHeaders(credential, TRAE, false)
+  const seen = new Map()
+  for (const key of Object.keys(headers)) {
+    const lowered = key.toLowerCase()
+    assert.equal(
+      seen.has(lowered),
+      false,
+      `请求头 ${key} 与 ${seen.get(lowered)} 是同一个头名的两种拼写：上游会对整个目录请求回 HTTP 400 + 空 body，插件于是静默回退兜底表`,
+    )
+    seen.set(lowered, key)
+  }
+  assert.equal(headers['X-Ide-Version-Code'], '20261124', '目录请求带的版本码就是选名册的那个')
+
+  console.log('ok  trae: 版本码 20261124 选全量名册、兜底表 id 用上游 config_name 而非 display_name、请求头不重复大小写拼写')
+}
+
 async function verifySourceRegressions({ ctx, adapters, call, creds }) {
   const { verifyLegacyQueueAdmission } = await import('./channel-queue-admission-test.mjs')
   await verifyLegacyQueueAdmission()
@@ -440,9 +1424,18 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
   await verifyChannelQueueRotation()
   const { verifyChannelPrFixes } = await import('./channel-pr-fixes-test.mjs')
   await verifyChannelPrFixes()
+  const { verifyRateLimitSpread } = await import('./rate-limit-spread-test.mjs')
+  await verifyRateLimitSpread()
   await verifyLoopResumeEvents()
   await verifyGatewayToolCallFrames()
   await verifyLobsteraiSuspendedAccount()
+  await verifyLobsteraiClaimFailureDetail()
+  await verifyTraeChatDeviceId()
+  await verifyTraeHeaderAlignment()
+  await verifyTraeCatalogHostFallback()
+  await verifyTraeEdgeBlocked()
+  await verifyTraeModelConfigNames()
+  await verifyTraeRequestShape()
 
   // ── #681：探测分派表、候选链与耗时回传 ─────────────────────────────────
   //
@@ -504,6 +1497,46 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
       creds.delete(loomyRef)
     }
     console.log('ok  #681 probe: loomy has an adapter, the chain skips dead models, latency is reported')
+  }
+
+  // ── #1159：探测分派表漏掉 minimax / raccoon ─────────────────────────────
+  //
+  // 两者都会写 `modelRateLimits`（grep 'updateModelRateLimit(' 可证），落 else 时
+  // 「测试」必然抛 `Unsupported probe adapter: <provider>`，「重测」也永远清不掉
+  // 标记。这是 #681 注释里记录的同型第 5 次。
+  {
+    const probe = await import('../vendor/channel-pack/src/account-probe.ts')
+    // Minimax speaks the Anthropic Messages wire, Raccoon the OpenAI chat one;
+    // each needs one well-formed content block to count as an answer.
+    const probeSse = (provider, text) => new Response(provider === 'minimax'
+      ? [
+        { type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], model: 'fixture', stop_reason: null } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 1, output_tokens: 1 } },
+        { type: 'message_stop' },
+      ].map(row => `event: ${row.type}\ndata: ${JSON.stringify(row)}\n\n`).join('')
+      : `data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+    for (const [provider, modelId] of [['minimax', 'fixture-minimax-model'], ['raccoon', 'fixture-raccoon-model']]) {
+      const id = `probe-${provider}-fixture`, ref = `PROBE_${provider.toUpperCase()}_FIXTURE`
+      creds.set(ref, { value: JSON.stringify({ access_token: 'probe-token', refresh_token: 'probe-refresh' }) })
+      await ctx.accountPool.addAccount({ id, provider, nickname: 'Probe fixture', credentialRef: ref, enabled: true, refreshable: false, createdAt: 1 })
+      const savedAudit = auditFetch
+      let reached = 0
+      try {
+        auditFetch = async () => { reached++; return probeSse(provider, '收到') }
+        const result = await probe.testAccount(ctx.accountPool, id, modelId, { timeoutMs: 1000 })
+        assert.equal(result.ok, true, `${provider} probe must reach its adapter: ${result.message ?? ''}`)
+        assert.equal(reached, 1, `${provider} sent exactly one probe request`)
+        assert.equal(/Unsupported probe adapter/.test(result.message ?? ''), false, `${provider} has an adapter branch`)
+      } finally {
+        auditFetch = savedAudit
+        await ctx.accountPool.removeAccount(id)
+        creds.delete(ref)
+      }
+    }
+    console.log('ok  #1159 probe: minimax and raccoon reach their adapters instead of falling through to Unsupported')
   }
   // 目录 `efforts` 的键序不是强度序（`dfmodel` 实测是 high/max/low），
   // 官方客户端还会按强度稳定排序；这条回归保证下发给 DSH 的档位序也是强度序。
@@ -1063,6 +2096,67 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
     const splitProse = await collect(consume(response(frame({ content: ' \n' }, null), frame({ content: 'answer' }))))
     assert.equal(assemble(splitProse).find(block => block.type === 'text').text, ' \nanswer')
     if (provider === 'trae') {
+      // #1309: use the actual DSH stream invariant, assembler and default retry policy.
+      // A nonempty reasoning block is not a visible answer. Do not replay its request.
+      const target = { ...options, model: 'deepseek-v4.1-flash-1214' }
+      const targetStream = (body, overrides = {}) => validate(adapters.get('trae').consumeSse(body, { ...target, ...overrides }))
+      const thought = { reasoning_content: 'Thinking about the question.' }
+      let attempts = 0
+      let result
+      do {
+        attempts++
+        result = await collect(targetStream(response(frame(thought, null), frame({ content: '  ' }))))
+      } while (attempts < 2 && result.at(-1).reason.kind === 'error'
+        && hostRetryPolicy.retryableCodes.includes(result.at(-1).reason.failure.code))
+      assert.equal(attempts, 1, 'reasoning-only stop must not trigger a second model request by default')
+      const end = result.at(-1).reason
+      assert.equal(end.kind, 'error', '#1309: do not present reasoning alone as a completed final answer')
+      assert.equal(end.failure.code, 'TRAE_REASONING_ONLY')
+      assert.match(end.failure.message, /正文/)
+      assert.deepEqual(assemble(result).map(b => b.type), ['reasoning'])
+      // A real SSE delimiter makes a data-less done unambiguous; an EOF-created
+      // delimiter only proves completion when the data is a complete JSON object.
+      const reasoningFrame = 'event: output\ndata: {"reasoning_content":"Thinking about the question."}\n\n'
+      for (const done of ['event: done\n\n', 'event: done\ndata: {}\n\n', 'event: done\ndata: {}']) {
+        const chunks = await collect(targetStream(new Response(reasoningFrame + done)))
+        assert.equal(chunks.at(-1).reason.failure?.code, 'TRAE_REASONING_ONLY', JSON.stringify(done))
+        assert.equal(hostRetryPolicy.retryableCodes.includes(chunks.at(-1).reason.failure.code), false)
+        assert.deepEqual(assemble(chunks).map(b => b.type), ['reasoning'])
+      }
+      const terminal = async (output, done) => (
+        await collect(targetStream(new Response(output + done)))
+      ).at(-1).reason
+      for (const data of ['{broken', 'null', '[]', 'true', '{"finish_reason":null}', '{"finish_reason":"unexpected"}']) {
+        const reason = await terminal(reasoningFrame, 'event: done\ndata: ' + data + '\n\n')
+        assert.equal(reason.kind, 'stop', 'unrecognized framed done keeps the existing general classification: ' + data)
+      }
+      for (const body of ['', 'event: done', 'event: done\ndata: {', 'event: done\ndata: null']) {
+        assert.equal((await terminal(reasoningFrame, body)).kind, 'max-tokens', 'undelimited or malformed EOF is not a completed reply')
+      }
+      assert.equal((await terminal('event: output\ndata: {"response":"answer"}\n\n', 'event: done\n\n')).kind, 'stop')
+      const reasonlessTool = await collect(targetStream(new Response(reasoningFrame
+        + 'event: output\ndata: {"tool_calls":[{"index":0,"id":"fixture","function":{"name":"read","arguments":"{}"}}]}\n\n'
+        + 'event: done\n\n')))
+      assert.equal(reasonlessTool.at(-1).reason.kind, 'max-tokens', 'the existing reason-less tool classification remains')
+      assert.ok(reasonlessTool.some(c => c.type === 'block-end' && c.block.type === 'tool-call' && c.block.name === 'read'))
+      assert.equal(assemble(reasonlessTool).some(b => b.type === 'tool-call'), false, 'host must not execute a length-marked tool')
+      const lastReason = async (...frames) => (await collect(targetStream(response(...frames)))).at(-1).reason
+      assert.equal((await lastReason(frame(thought, null), frame({ content: 'answer' }))).kind, 'stop')
+      assert.equal((await lastReason(frame(thought, null), frame(callDelta, 'tool_calls'))).kind, 'tool-calls')
+      assert.equal((await lastReason(frame(thought, 'length'))).kind, 'max-tokens')
+      assert.equal((await lastReason(frame({ content: ' ' }))).failure.code, 'EMPTY_RESPONSE')
+      assert.equal(thinking.at(-1).reason.kind, 'stop', 'other TRAE model IDs retain existing behavior')
+      const controller = new AbortController()
+      await assert.rejects(async () => {
+        for await (const row of targetStream(response(frame(thought)), { signal: controller.signal })) {
+          if (row.type === 'block-end') controller.abort()
+        }
+      }, { name: 'AbortError' })
+      await assert.rejects(collect(targetStream(new Response(
+        'event: error\ndata: {"code":1005,"message":"permission denied"}\n\n',
+      ))), { code: 'PERMISSION_DENIED' })
+      console.log('ok  #1309: host-facing reasoning-only termination, with or without a reason, no default replay, and unchanged neighboring outcomes')
+
       // Issue #910: the upstream can close the body after a text event without
       // ever sending `event: done`. That is a cut, not a normal answer.
       const eofNoDone = await collect(consume(new Response(
@@ -1476,7 +2570,7 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
         throw new Error(`unexpected offline request: ${url}`)
       }
       await assert.rejects(
-        ctx.loomyAuth.refreshAccountCredential(expiredRef),
+        ctx['our-free-model:loomyAuth'].refreshAccountCredential(expiredRef),
         error => error.name === 'RefreshTokenExpiredError' && /重新登录/.test(error.message),
       )
       assert.equal(probeCalls, 1, 'a definitive 100002 is not retried')
@@ -1496,7 +2590,7 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
         throw new Error(`unexpected offline request: ${url}`)
       }
       await assert.rejects(
-        ctx.loomyAuth.refreshAccountCredential(mixedRef),
+        ctx['our-free-model:loomyAuth'].refreshAccountCredential(mixedRef),
         error => error.name === 'RefreshTokenExpiredError',
       )
       assert.equal(probeCalls, 1, '100002 is terminal even when the transport status is 429')
@@ -1516,7 +2610,7 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
         }
         throw new Error(`unexpected offline request: ${url}`)
       }
-      await ctx.loomyAuth.refreshAccountCredential(recoveredRef)
+      await ctx['our-free-model:loomyAuth'].refreshAccountCredential(recoveredRef)
       assert.equal(probeCalls, 2, 'the second probe attempt succeeds')
       assert.ok(Date.now() - startedAt >= 150, 'the retry waits before the second attempt')
 
@@ -1536,13 +2630,13 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
         })
       }
       const controller = new AbortController()
-      const pendingProbe = ctx.loomyAuth.refreshAccountCredential(abortRef, undefined, undefined, controller.signal)
+      const pendingProbe = ctx['our-free-model:loomyAuth'].refreshAccountCredential(abortRef, undefined, undefined, controller.signal)
       await started
       controller.abort()
       await assert.rejects(pendingProbe, error => error.name === 'AbortError')
       assert.equal(probeCalls, 1, 'an aborted probe does not schedule the next two attempts')
 
-      // 5. chat 已经回 401 时，后续探测失败不能把认证失败遮成 502/SERVER。
+      // 5. 不带登录失效业务码的 chat 401 可能来自中间代理，不应判定凭据失效。
       probeFixture(defaultRef, 'probe-auth-mask-token')
       probeCalls = 0
       chatCalls = 0
@@ -1560,12 +2654,12 @@ async function verifySourceRegressions({ ctx, adapters, call, creds }) {
         throw new Error(`unexpected offline request: ${url}`)
       }
       await assert.rejects(collect(adapters.get('loomy').stream({ ...options, provider: 'loomy' })), error => {
-        assert.equal(error.code, 'AUTH')
+        assert.equal(error.code, 'SERVER')
         assert.equal(error.failure?.status, 401)
         return true
       })
-      assert.equal(probeCalls, 3, 'the auth refresh still makes its bounded probe attempts')
-      assert.equal(chatCalls, 1, 'a failed auth probe does not replay the rejected chat once more')
+      assert.equal(probeCalls, 0, 'a bare 401 does not trigger a credential probe')
+      assert.equal(chatCalls, 1, 'a bare 401 does not replay the rejected chat')
       console.log('ok  #752 loomy probe: transient faults defer to chat, 100002 remains terminal, queue/abort/auth stay bounded')
     } finally {
       auditFetch = savedAudit

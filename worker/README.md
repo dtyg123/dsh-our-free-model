@@ -69,7 +69,11 @@ New API 面板本身不按 IP 记账，这些视图由网关提供。Cloudflare 
 
 部署 Node 网关时，`auth-github.mjs` 和 `oauth-governor.mjs` 需要一并更新，保留现有 `users.json`、存储密钥和单实例配置。旧用户表在首次写入时增加短期回调记录；GitHub 访问令牌和续期令牌均加密存储。
 
-新版插件使用 `/auth/poll?link=...&retain=1` 领取，确认本机已保存后以 `x-ofm-user` 调用 `POST /auth/ack?link=...`。网关在确认前保留令牌最多 15 分钟，响应丢失可以重领；旧插件继续幂等领取，新插件也兼容没有 ACK 的网关。待领取令牌沿用上游实现加密保存在 users.json 中，同一存储与密钥下重启仍可领取；旧版一次领取且不持久化的网关不能保证重领。升级请避开正在授权的会话，并保持以下单实例配置。
+新版插件使用 `/auth/poll?link=...&retain=1` 领取，确认本机已保存后以 `x-ofm-user` 调用 `POST /auth/ack?link=...`。同一有效会话在确认前可重复领取，待领取令牌加密保存在 `users.json`，最长 15 分钟。ACK 删除记录后持久化成功才返回 200。写入失败返回 503 并保留交付，客户端会对服务端错误和传输失败做有界重试。本机已保存的令牌仍然有效。
+
+领取采用 PKCE 式绑定（#1115）。新版宿主在固定根证书的 HTTPS 预登记中发送 `x-ofm-login-challenge`（本机一次性校验值的 SHA-256，base64url），并等待 `x-ofm-login-binding: s256` 确认后再打开浏览器。领取与确认使用 `x-ofm-login-verifier`，新版宿主也核对领取响应的绑定确认。绑定标记、challenge 和截止时间随回调、Star 复查和待领取记录保存，原始 verifier 仅留在客户端内存。两个小时是绝对上限，重新打开浏览器也不会延期。校验不符时 `/auth/poll` 返回 403、`/auth/ack` 返回 401，记录可由合法客户端继续使用。绑定缺失、损坏或过期时，该会话必须重新发起。
+
+**部署顺序为先 worker，后客户端。** 先按上述单实例要求更新网关并保留存储与密钥，确认反向代理保留绑定请求和响应头，再发布新版客户端。旧客户端仍可通过新版网关发起明确标记的兼容会话。升级前请让旧网关发起的在途登录结束，缺少明确标记的旧记录需要重新登录。回滚到旧 worker 时，新版客户端无法建立新绑定，已发起的新版登录也需要在恢复新版 worker 后重新开始。已经落盘的用户令牌仍按现有授权规则工作。
 
 ## ⚠️ 只能单实例运行（cluster / instances>1 会直接坏）
 
@@ -209,3 +213,14 @@ npx wrangler deploy        # 如需限速，先取消 wrangler.toml 里 bindings
 离线套件直接驱动本仓库的 `worker.js`（同一份代码，无逻辑漂移）：`node scripts/test-all.mjs --only vault`，覆盖验签通过/时间戳过期/坏签名/未知路径/白名单外模型/超限 body/流式转发全链路。
 
 授权闸门另有一整套离线验收：`node scripts/test-all.mjs --only eac-auth`（或 `node scripts/eac-auth-test.mjs`）——GitHub 全部打桩、中继是本机回环服务器，覆盖 start 跳转形状、state 篡改/过期、star 通过 / 未 star 重检、令牌幂等领取且重启后仍可领取、新协议保存后匹配确认、未知链接按过期答复、users.json 不落明文、无令牌 / 未知令牌 / 已吊销令牌被拒、listing 不拦、取消 star 吊销、GitHub 不可达不误伤、退出登录、兼容期放行与按账号限流。
+
+### EAC 托管目录（默认关闭）
+
+仅 Node 网关可启用。使用现有的 UPSTREAM_URL 和 UPSTREAM_API_KEY，不配置第二份密钥。
+EAC_UPSTREAM_ROUTES 仅放服务器本地，示例为离线占位：
+```json
+{"chat":true,"models":{"demo":{"model":"fixture/demo","kind":"chat"}}}
+```
+逐项确认中继支持后再开启。未配置的操作保持 503。撤销开关后刷新目录，旧的托管 ID 仍不可用。
+生产环境必须在中继确认海外链路启用了证书与主机名校验，关闭计费请求重试。内部容器网络的 HTTP 只允许指定的本机服务。
+部署时将变更合入线上入口，保留调度、库存和 OAuth 限速模块。不要用仓库文件整份覆盖部署目录。

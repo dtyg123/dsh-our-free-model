@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { fork } from 'node:child_process'
@@ -9,6 +10,7 @@ import { fixture, invoke, code, sourcePort, verifyArtifact, mixedManifest, mixed
 import { openInstallStore } from '../index.mjs'
 import { NativeRuntime } from '../../runtime.mjs'
 import { PageHost } from '../../pages.mjs'
+import { allow, TEST_ADMINISTRATORS_SID, TEST_STRANGER_SID, TEST_SYSTEM_SID, TEST_USER_SID, withWindowsAclStub } from '../../tests/fixtures/windows-private-acl-fixture.mjs'
 
 const options = { timeout: 30_000 }
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex')
@@ -170,6 +172,28 @@ test('builtin overlay uninstall restores locked baseline; retained overlay data 
   await store.install({ id: 'fixture-package', version: '2.0.0' }); assert.equal((await store.readData('fixture-package', 'value')).toString(), 'overlay')
   await store.uninstall('fixture-package', { data: 'delete' }); assert.equal(active(store).artifactDigest, baseline)
   await assert.rejects(store.readData('fixture-package', 'value')); assert.deepEqual(store.history('fixture-package'), [])
+})
+
+test('rollback and removing an overlay preserve a package disabled after the upgrade', options, async t => {
+  const id = 'market-state'
+  const h = await fixture(t, [{ id, version: '1.0.0' }, { id, version: '2.0.0' }])
+  const { store, runtime } = await h.open()
+  await store.install({ id, version: '1.0.0', builtin: true })
+  await store.install({ id, version: '2.0.0' })
+  await store.disable(id)
+  await store.rollback(id)
+  assert.equal(active(store, id).version, '1.0.0')
+  assert.equal(active(store, id).enabled, false)
+  assert.equal(runtime.describe(id).enabled, false)
+
+  await store.install({ id, version: '2.0.0' })
+  await store.uninstall(id, { data: 'retain' })
+  assert.equal(active(store, id).origin, 'builtin')
+  assert.equal(active(store, id).enabled, false)
+  assert.equal(runtime.describe(id).enabled, false)
+  await store.close()
+  const reopened = await h.open()
+  assert.equal(reopened.runtime.describe(id).enabled, false)
 })
 
 test('all nine contribution kinds and active worker are revoked by disable/uninstall; generation always changes', options, async t => {
@@ -390,4 +414,38 @@ test('missing committed state or immutable ledger never silently reinitializes a
     await assert.rejects(h.open({ directory }), code('INSTALL_RECOVERY_REQUIRED'))
     assert.equal(fs.readFileSync(dataFile, 'utf8'), 'preserve-me')
   }
+})
+
+test('install protectDirectory accepts Administrators ownership only for members and rejects foreign or Deny ACEs', options, async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-install-admin-acl-'))
+  t.after(() => {
+    assert.equal(path.dirname(directory), os.tmpdir()); assert.ok(path.basename(directory).startsWith('ofm-install-admin-acl-'))
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+  const privateAcl = { owner: TEST_ADMINISTRATORS_SID, rules: [allow(TEST_USER_SID), allow(TEST_SYSTEM_SID)] }
+  await withWindowsAclStub({ member: true, acl: privateAcl }, async ({ state, importFresh }) => {
+    const { protectDirectory } = await importFresh(new URL('../disk.mjs', import.meta.url))
+    assert.equal(await protectDirectory(directory), fs.realpathSync(directory))
+    assert.ok(state.calls.whoami.some(args => args.includes('/groups')))
+    assert.ok(state.calls.icacls.at(-1).includes(`*${TEST_USER_SID}:(OI)(CI)F`))
+    assert.ok(state.calls.icacls.at(-1).includes('*S-1-5-18:(OI)(CI)F'))
+    for (const rules of [undefined, null, [], allow(TEST_USER_SID), [null]]) {
+      state.acl = { owner: TEST_USER_SID, rules }
+      await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+    }
+    state.acl = { owner: TEST_ADMINISTRATORS_SID, rules: [allow(TEST_ADMINISTRATORS_SID), allow(TEST_SYSTEM_SID)] }
+    await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+    state.acl = { owner: TEST_ADMINISTRATORS_SID, rules: [allow(TEST_USER_SID), allow(TEST_ADMINISTRATORS_SID), allow(TEST_SYSTEM_SID)] }
+    await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+    state.acl = { owner: TEST_ADMINISTRATORS_SID, rules: [allow(TEST_USER_SID), allow(TEST_SYSTEM_SID), allow('S-1-1-0')] }
+    await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+    state.acl = { owner: TEST_ADMINISTRATORS_SID, rules: [allow(TEST_USER_SID), allow(TEST_SYSTEM_SID), { sid: 'S-1-5-32-545', type: 'Deny' }] }
+    await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+    state.acl = { owner: TEST_STRANGER_SID, rules: [allow(TEST_STRANGER_SID), allow(TEST_SYSTEM_SID)] }
+    await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+  })
+  await withWindowsAclStub({ member: false, acl: privateAcl }, async ({ importFresh }) => {
+    const { protectDirectory } = await importFresh(new URL('../disk.mjs', import.meta.url))
+    await assert.rejects(protectDirectory(directory), code('INSTALL_STORAGE_UNSAFE'))
+  })
 })
