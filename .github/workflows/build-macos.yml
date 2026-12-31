@@ -24,10 +24,25 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: packages/desktop/src-tauri
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26.x'
           cache: false
+      - name: Cache the engine toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .verify/magpie-go-cache
+            .verify/magpie-go-mod
+          key: magpie-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-magpie-engine.mjs', 'scripts/magpie-engine-patches/*.patch') }}
+          restore-keys: |
+            magpie-go-${{ runner.os }}-${{ runner.arch }}-
+      - name: 校验当前版本的发行说明
+        run: node scripts/release-notes.mjs "v$(node -p 'require("./package.json").version')"
       - name: 安装锁定依赖并检查已提交的界面资源
         run: |
           npm ci --ignore-scripts

@@ -24,6 +24,13 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: packages/desktop/src-tauri
+      - name: 校验当前版本的发行说明
+        shell: bash
+        run: node scripts/release-notes.mjs "v$(node -p 'require("./package.json").version')"
       - name: 安装锁定依赖并检查已提交的界面资源
         run: |
           npm ci --ignore-scripts

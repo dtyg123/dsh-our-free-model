@@ -7,7 +7,7 @@ import { createModelRuntime, createRuntimeStores } from '../../src/core/runtime.
 import { ROUTE_MAIN, ROUTE_REGION } from '../../src/adapter.js'
 import { modelAvailability } from '../../src/model-test.js'
 import { STATE } from '../../src/probe.js'
-import { buildModelVisibility, isModelHidden } from '../../src/store.js'
+import { buildModelVisibility, isModelHidden, recordGatewayUsage } from '../../src/store.js'
 import { openAiMediaRows, publicModelRows as publicCoreModelRows } from '../../src/core/completion.js'
 import { createEacMultimodal } from '../../src/multimodal.js'
 import { createAudioHttp } from '../../src/audio-http.js'
@@ -26,6 +26,9 @@ import { createSubscriptionRuntime } from '../../src/subscription-completion.js'
 import { createMagpieEngine, findAgentCli } from '../../src/magpie-engine.js'
 import { createExtensionRuntime } from '../../src/extensions.js'
 import { resolveProductionMode } from '../../src/plugin-platform/production-config.mjs'
+import { startNativeChannelSnapshot } from '../../src/plugin-platform/channel-snapshot.mjs'
+import { authenticateGatewayKey, gatewayKeyAllows } from '../../src/gateway-keys.js'
+import { createGatewayLimiter } from '../../src/gateway-limits.js'
 import { readTraeMaxContextPreference, withTraeMaxContextPreference } from '../../src/trae-max-context.mjs'
 import {
   CANDIDATE_CAPABILITIES, prepareCandidateDirectory, openCandidateHost, createProductionNativeCandidate,
@@ -36,10 +39,12 @@ import { combineSubscriptionRuntimes, createMagpieModels } from '../../src/magpi
 import { createRuntimeHostPorts } from '../local-hub/shared/runtime-ports.mjs'
 import { createLocalHub, pausedHubForStorageError } from '../local-hub/index.mjs'
 import { createGateway as createLocalGateway } from '../local-hub/gateway.mjs'
+import { createMediaGateway } from '../local-hub/media/gateway.mjs'
 import { createEacAudioPort } from '../local-hub/shared/providers.mjs'
 import { createManagedAgentPorts } from '../local-hub/shared/agent-host.mjs'
 import { createHubApi, sendHubError } from '../local-hub/api.mjs'
 import { LocalHubError } from '../local-hub/contracts.mjs'
+import { createLeaderboard } from '../../src/leaderboard/service.mjs'
 
 const PRODUCT = 'our-free-model-standalone'
 const VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
@@ -207,6 +212,7 @@ export async function startStandalone({
   let localGateway
   let listener
   let management
+  let leaderboard
   let channels
   let subscriptions
   let magpieEngine
@@ -500,6 +506,8 @@ export async function startStandalone({
     }
     stores = createRuntimeStores({ dataDir, logger })
     marketStatsClient = await openMarketStats({ dataDir })
+    try { leaderboard = createLeaderboard({ dataDir }) }
+    catch { logger.warn?.('our-free-model leaderboard: disabled') }
     const { settings } = stores
     const savedPort = settings.get().standalonePort
     const requestedPort = port ?? (Number.isInteger(savedPort) && savedPort >= 0 && savedPort <= 65535 ? savedPort : 18900)
@@ -601,6 +609,7 @@ export async function startStandalone({
     runtime = createModelRuntime({
       ...stores, settings: localGateway.runtimeSettings, logger, attributionUserAgent: `${PRODUCT}/${VERSION}`,
       sealedCredential: eac.credential,
+      onSealedStarRequired: eac.invalidateVerification,
       subscriptionRuntime: combinedSubscriptionRuntime,
       extensionRuntime: extensions,
       eacAccess,
@@ -710,14 +719,22 @@ export async function startStandalone({
       dataDir, logger, gateway: localGateway, localHubOptions,
       workbench: () => management?.workbench, library: () => management?.library,
       agentOrigin: () => listener ? `http://${host === '::1' ? '[::1]' : host}:${listener.port}` : null,
-      onReady: hub => { media.audio = createAudioHttp({ service: hub.createAudioAdapter(eacModels) }) },
+      onReady: hub => {
+        media.audio = createAudioHttp({ service: hub.createAudioAdapter(eacModels) })
+        const mediaModule = hub.registry?.module?.('media')
+        if (mediaModule) media.images = createMediaGateway(mediaModule).images
+      },
       onStartupStage: backgroundLocalHub ? undefined : onStartupStage,
     })
     onStartupStage?.('MANAGEMENT_INIT')
     const managementCandidate = nativeCandidateReady?.then(candidate => withTraeMaxContextPreference(candidate, readNativeTraeMaxContext))
     managementCandidate?.catch(() => {})
+    const nativeChannelSnapshot = managementCandidate
+      ? startNativeChannelSnapshot(managementCandidate, { logger })
+      : undefined
     management = createManagement({
-      stores, runtime, channels, eac, readAccess, subscriptions, workbenchOptions, extensions, marketStatsClient, nativeCandidate: managementCandidate,
+      stores, runtime, channels, eac, leaderboard, readAccess, subscriptions, workbenchOptions, extensions, marketStatsClient,
+      nativeCandidate: managementCandidate, nativeChannels: () => nativeChannelSnapshot?.list() ?? [],
       magpieEngine, magpieModels, optionalWorkbench, media,
       localHub: {
         async handleRequest(req, res, admission) {
@@ -749,10 +766,20 @@ export async function startStandalone({
       },
     })
     onStartupStage?.('PORT_BIND')
+    const gatewayLimiter = createGatewayLimiter()
     listener = await startForwardServer({
       config: () => ({ host, port: requestedPort, enabled: settings.get().enabled !== false, key: settings.get().forwardKey }),
       complete: runtime.complete,
       modelRows: runtime.publicModelRows, media,
+      authenticate: key => {
+        try { return authenticateGatewayKey(settings.get().gatewayKeys ?? [], key) } catch { return null }
+      },
+      authorize: ({ principal, scope, model }) => gatewayKeyAllows(principal, { scope, model }),
+      gatewayAdmit: ({ principal, estimateTokens }) => gatewayLimiter.admit(principal, { estimateTokens }),
+      gatewaySettle: ({ principal, estimatedTokens, actualTokens }) => gatewayLimiter.settle(principal, { estimatedTokens, actualTokens }),
+      onGatewayUsage: event => {
+        try { recordGatewayUsage(stores.stats, event.principal?.id, { tokens: event.tokens, estimatedTokens: event.estimatedTokens, status: event.status }) } catch { /* telemetry never blocks inference */ }
+      },
       optimize: () => localOptimizeConfig(settings.get().localOptimize),
       health: () => ({
         ok: true, service: PRODUCT, product: 'standalone', version: VERSION,
@@ -864,12 +891,14 @@ export async function startStandalone({
         // Start every closer before awaiting so one failure cannot skip the rest.
         start(() => localHub.close())
         start(() => management.dispose())
+        start(() => leaderboard?.dispose())
         start(() => closeRelay())
         start(() => listener.close())
         start(() => channels.close())
         start(() => eac.dispose())
         start(() => magpieModels?.close())
         start(() => nativeModels?.close())
+        start(() => nativeChannelSnapshot?.close())
         start(() => magpieEngine?.close())
         start(() => optionalWorkbench?.close())
         start(() => marketStatsClient?.close?.())
@@ -910,6 +939,7 @@ export async function startStandalone({
     clearInterval(registryTimer)
     const cleanupErrors = await runCleanupSteps([
       () => management?.dispose(),
+      () => leaderboard?.dispose(),
       () => localHub?.close(),
       () => localGateway?.close(),
       () => nativeModels?.close(),

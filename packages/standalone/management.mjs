@@ -22,10 +22,14 @@ import {
 import { freeLaneExitSnapshot, clearLaneExits, laneProxyEcho, egressOutlet, outletLabel, normalizeSubscriptionInterval } from '../../src/egress.js'
 import { createWorkbench } from './workbench.mjs'
 import { createAgentSessionGraph } from './agent-sessions.mjs'
-import { createProviderManagement } from './providers.mjs'
+import { createProviderLifetimes, createProviderManagement } from './providers.mjs'
 import { createWorkbenchLibrary, resolveWorkbenchDataDir } from './library.mjs'
 import { createRoutingManagement } from './routing.mjs'
 import { createDesktopUpdater } from './desktop-update.mjs'
+import { createQuotaCenter } from '../../src/quota-center.mjs'
+import { createUsageReadModel } from '../../src/plugin-platform/usage-read-model.mjs'
+import { createGatewayKey, listGatewayKeys, revokeGatewayKey } from '../../src/gateway-keys.js'
+import { normalizeChannelPreferences } from '../../src/channel-preferences.js'
 import { createFeedback } from './feedback.mjs'
 import { DISCLAIMER, DISCLAIMER_VERSION, disclaimerAcknowledged } from '../../src/disclaimer.js'
 import { pageBridgeSource } from '../../src/plugins.js'
@@ -36,6 +40,7 @@ import { saverConfig, emptySavings, savingsPercent, describeSavingsTotal } from 
 import { CAVEMAN_LEVELS, PONYTAIL_LEVELS } from '../../src/token-saver/prompts.js'
 import { OPTIMIZATIONS } from '../../src/local-optimize.js'
 import { probeHeadroom } from '../../src/token-saver/headroom.js'
+import { createLeaderboardApi } from '../../src/leaderboard/api.mjs'
 
 const PREFIX = '/api/management'
 const BOOTSTRAP_MS = 10 * 60_000
@@ -253,6 +258,7 @@ const PRIVILEGED_SETTINGS_KEYS = new Set([
 const COMPATIBILITY_CHANNEL_METHODS = new Set([
   'account.list', 'backup.status', 'captcha.carrierUrl', 'captcha.demand', 'checkin.status',
   'cline.quota', 'cline.requestLog', 'credits.balances', 'credits.status', 'gateway.getEnabled',
+  'model.getAgentV3', 'model.getAgentV5', 'model.getAgentIncremental',
   'model.getMaxContext', 'model.list', 'onboarding.status', 'provider.getOrder', 'provider.status',
   'usage.badge', 'usage.tokenLedger', 'usage.tokenLedgerHistory',
 ])
@@ -393,11 +399,12 @@ function outletMask(raw) {
 }
 
 /** 管理读写要求鉴权；登录恢复仅允许同源页面触发固定本机动作。 */
-export function createManagement({ stores, runtime, channels, eac, readAccess = () => eac?.cached?.(), subscriptions, workbenchOptions, magpieEngine, magpieModels, optionalWorkbench, extensions, marketStatsClient, nativeCandidate, onEngineStarted, onSubscriptionsChanged, info, onSettingsChanged, loginTerminal = openLoginTerminal, media, localHub, desktopPlatform = process.platform, desktopArch = process.arch }) {
+export function createManagement({ stores, runtime, channels, eac, leaderboard, readAccess = () => eac?.cached?.(), subscriptions, workbenchOptions, magpieEngine, magpieModels, optionalWorkbench, extensions, marketStatsClient, nativeCandidate, nativeChannels = () => [], onEngineStarted, onSubscriptionsChanged, info, onSettingsChanged, loginTerminal = openLoginTerminal, media, localHub, desktopPlatform = process.platform, desktopArch = process.arch, logger = console }) {
   // `desktopPlatform`/`desktopArch` are threaded from the caller instead of read
   // from `process` so the Windows-only update flow stays exercisable on a test
   // runner that is neither (`desktop-update.mjs` already takes them this way).
   const desktopUpdate = createDesktopUpdater({ dataDir: info().dataDir, version: process.env.OFM_DESKTOP_VERSION, platform: desktopPlatform, arch: desktopArch })
+  const leaderboardApi = createLeaderboardApi(leaderboard)
   let bootstrap = { token: crypto.randomBytes(32).toString('base64url'), until: Date.now() + BOOTSTRAP_MS }
   const sessions = new Map()
   const privilegedSessions = new Set()
@@ -507,17 +514,19 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
   }) : undefined
   const emptyAggregate = Object.freeze({})
   const readAggregate = () => stores.settings.get().aggregate ?? emptyAggregate
+  const lifetimes = createProviderLifetimes()
   const commitAggregate = (expected, next) => {
     if (readAggregate() !== expected) return false
     try { persist({ aggregate: next }) } catch { throw c10Fault('settings_write_failed') }
+    lifetimes.committed(expected, readAggregate())
     runtime.syncAggregateCatalog()
     return true
   }
   const localModels = runtime ? createLocalModels({
-    readAggregate, commitAggregate, defaultBaseUrls: media?.defaultLocalBaseUrls,
+    readAggregate, commitAggregate, onlyTestChanged: lifetimes.onlyTestChanged, defaultBaseUrls: media?.defaultLocalBaseUrls,
     benchmark: (id, { signal }) => benchmarkLocalModel(readAggregate, id, signal),
   }) : undefined
-  const providerManagement = runtime ? createProviderManagement({ stores, runtime, persist, localModels }) : undefined
+  const providerManagement = runtime ? createProviderManagement({ stores, runtime, persist, localModels, lifetimes }) : undefined
 
   function multimodalView() {
     const { speechModels, asrModels, ...capabilities } = media.eacModels.describe()
@@ -603,6 +612,10 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
     json(res, failure.status, failure.body, failure.headers)
   }
   const routingManagement = runtime ? createRoutingManagement({ stores, runtime, persist, readAccess }) : undefined
+  const quotaCenter = createQuotaCenter({
+    stores, subscriptions, nativeCandidate, channels, logger,
+    usageReadModel: runtime ? createUsageReadModel({ stats: stores.stats, catalog: () => runtime.catalog ?? [] }) : undefined,
+  })
   const library = workbench ? createWorkbenchLibrary({ dataDir, workbench }) : undefined
   const feedback = createFeedback({ settings: () => stores.settings.get(), persist })
   workbench?.setLibrary(library)
@@ -617,6 +630,7 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
     return {
       ...info(),
       channels: channels?.state(),
+      nativeChannels: nativeChannels(),
       eacAuth,
       eacPreview: freshEacAuthorization(eacAuth) ? eacModelPreview() : [],
       settings: managementSettings(stores.settings.get(), sessionAuthenticated(req)),
@@ -1042,6 +1056,14 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
       sessions.delete(cookie(req))
       privilegedSessions.delete(cookie(req))
       json(res, 200, { ok: true }, { 'set-cookie': clearCookie() })
+    } else if (pathname === `${PREFIX}/leaderboard` || pathname.startsWith(`${PREFIX}/leaderboard/`)) {
+      const suffix = pathname.slice(`${PREFIX}/leaderboard`.length) || '/'
+      const result = await leaderboardApi.dispatch({
+        method, path: suffix, query: new URL(req.url ?? '/', 'http://localhost').searchParams,
+        hasBody: !!req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0,
+        readBody: () => readBody(req),
+      })
+      json(res, result.status, result.body)
     } else if (pathname === `${PREFIX}/desktop-update` && method === 'GET') {
       json(res, 200, desktopStatus())
     } else if (pathname === `${PREFIX}/desktop-update/check` && method === 'POST') {
@@ -1174,7 +1196,7 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
     } else if (pathname.startsWith(`${PREFIX}/library/`) && method === 'POST' && library) {
       const action = pathname.slice(`${PREFIX}/library/`.length)
       const actions = {
-        'profiles/save': 'saveProfile', 'profiles/apply': 'applyProfile', 'profiles/remove': 'removeProfile',
+        'profiles/save': 'saveProfile', 'profiles/preview': 'previewProfile', 'profiles/apply': 'applyProfile', 'profiles/remove': 'removeProfile',
         'resources/save': 'saveResource', 'resources/remove': 'removeResource',
       }
       const body = await readBody(req, 1024 * 1024 + 8192)
@@ -1224,6 +1246,26 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
       } else throw fail(404, msg(req, '订阅操作不存在', 'Subscription operation not found'))
       runtime.syncAggregateCatalog()
       json(res, 200, { accounts: accountsWithHealth(subscriptions.list(), stores.stats.get()) })
+    } else if (method === 'GET' && pathname === `${PREFIX}/quota`) {
+      json(res, 200, await quotaCenter.view())
+    } else if (method === 'POST' && pathname === `${PREFIX}/quota/refresh`) {
+      if (!sessionAuthenticated(req)) throw fail(403, msg(req, '刷新额度需要已登录的本地管理会话', 'Refreshing quota requires a signed-in local management session'))
+      const body = await readBody(req, 32 * 1024)
+      const controller = new AbortController()
+      const abort = () => controller.abort()
+      res.once('close', abort)
+      try {
+        await quotaCenter.refresh({ signal: controller.signal,
+          includeSubscriptions: body?.includeSubscriptions !== false,
+          includeNative: body?.includeNative !== false,
+          includeLegacy: body?.includeLegacy !== false })
+        if (!controller.signal.aborted) json(res, 200, await quotaCenter.view())
+      } finally { res.removeListener('close', abort) }
+    } else if (method === 'POST' && pathname === `${PREFIX}/quota/settings`) {
+      if (!sessionAuthenticated(req)) throw fail(403, msg(req, '修改额度提醒需要已登录的本地管理会话', 'Changing quota alerts requires a signed-in local management session'))
+      const body = await readBody(req, 32 * 1024)
+      quotaCenter.setSettings(body)
+      json(res, 200, await quotaCenter.view())
     } else if (method === 'GET' && pathname === `${PREFIX}/feedback`) {
       json(res, 200, feedback.status())
     } else if (method === 'POST' && pathname.startsWith(`${PREFIX}/feedback/`)) {
@@ -1234,6 +1276,13 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
       else if (action === 'signout') json(res, 200, feedback.signOut())
       else if (action === 'submit') json(res, 200, await feedback.submit(body))
       else throw fail(404, '反馈操作不存在')
+    } else if (method === 'GET' && pathname === `${PREFIX}/channels/preferences`) {
+      json(res, 200, { preferences: normalizeChannelPreferences(stores.settings.get().channelPreferences) })
+    } else if (method === 'POST' && pathname === `${PREFIX}/channels/preferences`) {
+      const body = await readBody(req, 64 * 1024)
+      const preferences = normalizeChannelPreferences(body)
+      persist({ channelPreferences: preferences })
+      json(res, 200, { preferences })
     } else if (method === 'POST' && pathname === `${PREFIX}/channels/rpc` && channels) {
       // 渠道备份导入包含多账号凭据，仍限制总大小，但不能套设置表单的 16KB。
       const body = await readBody(req, 8 * 1024 * 1024)
@@ -1351,6 +1400,30 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
       if (until && privileged) privilegedSessions.add(id)
       bootstrap = null
       json(res, 200, { key: stores.settings.get().forwardKey })
+    } else if (method === 'GET' && pathname === `${PREFIX}/gateway/keys`) {
+      try {
+        const usage = stores.stats?.get?.().gatewayKeys ?? {}
+        json(res, 200, { keys: listGatewayKeys(stores.settings.get().gatewayKeys ?? []).map(key => ({
+          ...key, ...(usage[key.id] && typeof usage[key.id] === 'object' ? { usage: usage[key.id] } : {}),
+        })) })
+      }
+      catch { throw fail(500, msg(req, '已保存的网关 Key 数据无效', 'Stored gateway keys are invalid')) }
+    } else if (method === 'POST' && pathname === `${PREFIX}/gateway/keys`) {
+      if (!sessionAuthenticated(req)) throw fail(403, msg(req, '创建网关 Key 需要已登录的本地管理会话', 'Creating a gateway key requires a signed-in local management session'))
+      const body = await readBody(req, 32 * 1024)
+      let created
+      try { created = createGatewayKey(stores.settings.get().gatewayKeys ?? [], body) }
+      catch (error) { throw fail(400, msg(req, String(error?.message ?? error), String(error?.message ?? error))) }
+      persist({ gatewayKeys: created.records })
+      json(res, 200, { key: created.key, metadata: created.metadata, keys: listGatewayKeys(created.records) })
+    } else if (method === 'POST' && pathname === `${PREFIX}/gateway/keys/revoke`) {
+      if (!sessionAuthenticated(req)) throw fail(403, msg(req, '撤销网关 Key 需要已登录的本地管理会话', 'Revoking a gateway key requires a signed-in local management session'))
+      const body = await readBody(req, 32 * 1024)
+      let records
+      try { records = revokeGatewayKey(stores.settings.get().gatewayKeys ?? [], body?.id) }
+      catch (error) { throw fail(error?.code === 'NOT_FOUND' ? 404 : 400, msg(req, String(error?.message ?? error), String(error?.message ?? error))) }
+      persist({ gatewayKeys: records })
+      json(res, 200, { keys: listGatewayKeys(records) })
     } else if (method === 'POST' && pathname === `${PREFIX}/models/refresh`) {
       const body = await readBody(req)
       if (body.probe !== undefined && typeof body.probe !== 'boolean') throw fail(400, msg(req, 'probe 必须是布尔值', 'probe must be a boolean'))
@@ -1449,6 +1522,6 @@ export function createManagement({ stores, runtime, channels, eac, readAccess = 
       }
       return true
     },
-    dispose() { desktopUpdate.close(); closed = true; bootstrap = null; sessions.clear(); privilegedSessions.clear(); return workbench?.dispose() },
+    dispose() { desktopUpdate.close(); quotaCenter.close(); closed = true; bootstrap = null; sessions.clear(); privilegedSessions.clear(); return workbench?.dispose() },
   }
 }

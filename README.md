@@ -90,10 +90,12 @@ dsh plugin --profile web add @ebony-vinyl/dsh-our-free-model
 <img src="docs/images/rails/p-case.svg" width="21" alt="" align="middle"> **手工安装**　将可信安装包放入 `<DSH_HOME>/profiles/<profile>/vendor/`，在 profile 的 `package.json` 的 `dependencies` 中加入以下条目。
 
 ```json
-"dsh-our-free-model": "file:./vendor/dsh-our-free-model-3.2.7.tgz"
+"dsh-our-free-model": "file:./vendor/dsh-our-free-model-3.2.13.tgz"
 ```
 
 <a name="安装遇到问题"></a>把 `dsh-our-free-model` 追加到 `dsh.profile.bundles`，安装包文件名应与仓库版本一致。详见[安装与排错](docs/install.md)。
+
+DSH 宿主没有提供加载器时，仍可查看插件状态。更新后请重启宿主使新代码生效。
 
 <a name="这是什么"></a><a name="模型从哪里来"></a><a name="界面"></a><a name="功能详解"></a>
 
@@ -123,9 +125,13 @@ OFM 是客户端，不托管、不修改、不过滤上游模型的输出。回�
 
 EAC 需使用[受支持的宿主](docs/features.md#账号渠道与-eac)，并经 GitHub 授权并给仓库点 Star，模型以网关实际开放情况为准。中国大陆以外可能无法访问。EAC 协付会转发完整请求，包括提示词、上下文、工具结果和附件，运营方能看到正文。留存、训练和删除政策仍待确认。
 
+[用量排行榜](docs/features.md#用量排行榜)默认关闭。使用与 EAC 授权相同的 GitHub 账号登录并开启「参与排行榜」后，可查看用户榜和生态概览。是否公开昵称由你单独选择。
+
 凭据文件只存本机，调用模型、查询额度或刷新令牌时会向所选服务商发送认证材料。详见[网络与隐私边界](docs/privacy-and-network.md)。
 
 <a name="社区与支持"></a><a name="目录"></a>
+
+想和其他用户聊聊？在桌面版或独立版点顶栏的「交流群」，在 DSH 插件中打开「关于 → 交流群」。两端都可以在反馈页点「加群聊聊」，无需登录 GitHub。[查看加群方式](docs/features.md#加入交流群)
 
 **反馈与许愿**：插件和独立版已更新默认反馈地址。若旧版无法连接，请升级后在反馈页重新用 GitHub 登录。
 

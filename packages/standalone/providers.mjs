@@ -1,14 +1,17 @@
+import { isDeepStrictEqual } from 'node:util'
 import { listProviders, getProvider, isUserProvider } from '../../src/providers/index.js'
-import { currentMetadata, discoverModels, testProvider } from '../../src/aggregate.js'
+import { bindProviderLifetime, currentMetadata, discoverModels, testProvider } from '../../src/aggregate.js'
 import { canAutoRouteLocal, createLocalModels, localDefaultAfter, managedLocalAt, normalizeLocalBaseUrl } from '../../src/local-models.js'
 import { maskProxyUrl, providerProxy } from '../../src/egress.js'
 import { isDeniedChannel } from '../../src/magpie-policy.js'
 
 const EN = {
   '模型清单必须为不超过 300 项的模型名称数组': 'The model list must be an array of up to 300 model names',
+  '供应商配置已变更，请刷新后重试': 'Provider settings changed. Refresh and try again.',
   '请选择供应商': 'Select a provider',
   '此渠道不在本应用的提供范围内': 'This channel is not offered by this app',
   '未知供应商': 'Unknown provider',
+  'OFM Local 由本地工坊管理': 'OFM Local is managed by Local Studio',
   '此渠道请使用订阅账号导入': 'Import a subscription account for this channel instead',
   '不支持的供应商设置字段': 'Unsupported provider setting field',
   'enabled 必须为布尔值': 'enabled must be a boolean',
@@ -28,6 +31,16 @@ const modelsOf = value => {
   return [...new Set(value.map(id => id.trim()))]
 }
 
+// Legacy lists have no scope in modelMetadata. Compare the effective source
+// so re-saving a default URL or an empty optional field keeps a valid list.
+function staleLegacyListing(provider, before, after) {
+  if (!Array.isArray(before.discovered) || provider.id === 'ofm_local' || managedLocalAt(provider.id, before)) return false
+  const text = value => typeof value === 'string' ? value.trim() : ''
+  const base = row => (text(row.baseUrl) || provider.baseUrl || '').replace(/\/+$/, '')
+  const proxy = row => text(row.proxy).replace(/\/$/, '')
+  return base(before) !== base(after) || text(before.apiKey) !== text(after.apiKey) || proxy(before) !== proxy(after)
+}
+
 export function publicProviders(section) {
   return Object.fromEntries(Object.entries(section?.providers ?? {})
     .filter(([id]) => isUserProvider({ id })).map(([id, value]) => [id, {
@@ -42,17 +55,59 @@ export function publicProviders(section) {
   }]))
 }
 
-export function createProviderManagement({ stores, runtime, persist, localModels }) {
+// Track committed inputs, including absence. Result-only writes (including
+// managed catalog probes) must not invalidate a concurrent operation.
+export function createProviderLifetimes() {
+  const versions = new Map()
+  const tests = new WeakMap()
+  function lifetime(id, setting) {
+    const inputs = setting && [
+      setting.enabled !== false, setting.baseUrl, setting.apiKey, setting.accountId, setting.proxy,
+      Array.isArray(setting.models) ? setting.models.slice() : [], managedLocalAt(id, setting)?.baseUrl,
+    ]
+    const previous = versions.get(id)
+    if (previous && isDeepStrictEqual(previous.inputs, inputs)) return previous.token
+    const token = {}
+    versions.set(id, { inputs, token })
+    return token
+  }
+  return {
+    lifetime,
+    // Observe intermediate commits even when a later save restores the original values.
+    committed(before, after) {
+      for (const id of versions.keys()) {
+        if (before.providers?.[id] !== after.providers?.[id]) lifetime(id, after.providers?.[id])
+      }
+    },
+    recordTest(before, after) {
+      const token = tests.get(before) ?? {}
+      tests.set(before, token)
+      tests.set(after, token)
+    },
+    onlyTestChanged: (before, after) => tests.has(before) && tests.get(before) === tests.get(after),
+  }
+}
+
+export function createProviderManagement({ stores, runtime, persist, localModels, lifetimes = createProviderLifetimes() }) {
   const empty = {}
   const readAggregate = () => stores.settings.get().aggregate ?? empty
   const writeAggregate = aggregate => {
+    const previous = readAggregate()
     persist({ aggregate })
+    lifetimes.committed(previous, readAggregate())
     runtime.syncAggregateCatalog()
+  }
+  runtime[bindProviderLifetime]?.(lifetimes.lifetime)
+  function currentProvider(id, token, signal) {
+    signal?.throwIfAborted()
+    const current = readAggregate().providers?.[id]
+    if (lifetimes.lifetime(id, current) !== token) throw fail('供应商配置已变更，请刷新后重试', 409)
+    return current
   }
   // D supplies its shared instance so legacy discovery and local actions share
   // the same cache and provider lock. Standalone callers can still use this factory.
   const locals = localModels ?? createLocalModels({
-    readAggregate,
+    readAggregate, onlyTestChanged: lifetimes.onlyTestChanged,
     commitAggregate(expected, next) {
       if (readAggregate() !== expected) return false
       writeAggregate(next)
@@ -142,28 +197,42 @@ export function createProviderManagement({ stores, runtime, persist, localModels
       // A changed endpoint or credential invalidates the old connectivity verdict.
       if (next.proxy !== previous.proxy || next.baseUrl !== previous.baseUrl || next.apiKey !== previous.apiKey) {
         delete next.lastTest
-        if (next.modelMetadata) {
+        if (next.modelMetadata || staleLegacyListing(provider, previous, next)) {
           delete next.modelMetadata
           delete next.discovered
         }
       }
       return write(provider.id, next)
     },
-    remove({ providerId }) { get(providerId); return write(providerId, null) },
+    remove({ providerId }) {
+      const { id } = get(providerId)
+      // Preserve the management route's Local Studio restriction after lookup.
+      if (id === 'ofm_local') throw fail('OFM Local 由本地工坊管理', 403)
+      return write(id, null)
+    },
     async test({ providerId }, signal) {
-      get(providerId)
-      const started = stores.settings.get().aggregate?.providers?.[providerId]
-      const result = await testProvider(stores.settings.get().aggregate, providerId, { signal })
-      const current = stores.settings.get().aggregate?.providers?.[providerId]
-      if (current && current === started && !signal?.aborted) write(providerId, { ...current, lastTest: { ...result, at: Date.now() } })
+      const { id } = get(providerId)
+      const section = readAggregate()
+      const started = section.providers?.[id]
+      const token = lifetimes.lifetime(id, started)
+      const result = await testProvider(section, id, { signal })
+      const current = currentProvider(id, token, signal)
+      if (current && current.lastTest === started.lastTest) {
+        const next = { ...current, lastTest: { ...result, at: Date.now() } }
+        write(id, next)
+        lifetimes.recordTest(current, next)
+      }
       return result
     },
     async discover({ providerId }, signal) {
       const { id } = get(providerId)
-      const started = readAggregate().providers?.[id]
+      const section = readAggregate()
+      const started = section.providers?.[id]
+      const token = lifetimes.lifetime(id, started)
       if (managedLocalAt(id, started) && started.enabled === true) {
         try {
           const view = await locals.refresh({ providerId: id }, { signal })
+          currentProvider(id, token, signal)
           const local = view.providers.find(row => row.id === id)
           if (local.status === 'online') return { models: local.models.filter(canAutoRouteLocal).map(row => row.modelId) }
         } catch (error) {
@@ -171,14 +240,17 @@ export function createProviderManagement({ stores, runtime, persist, localModels
             throw Object.assign(error, { statusCode: 409, en: error.message })
           }
           if (error?.code !== 'request_timeout') throw error
+          currentProvider(id, token, signal)
         }
         return { models: null, note: '供应商没有可用的模型列表接口' }
       }
-      const snapshot = await discoverModels(readAggregate(), id, { signal, force: true })
+      const snapshot = await discoverModels(section, id, { signal, force: true, lifetime: token })
+      const current = currentProvider(id, token, signal)
       const ids = snapshot?.rows.map(row => row.id) ?? null
       if (ids === null) return { models: null, note: '供应商没有可用的模型列表接口' }
-      const current = readAggregate().providers?.[id]
-      if (current && current === started && !signal?.aborted) write(id, { ...current, discovered: ids, modelMetadata: snapshot })
+      if (current && current.discovered === started.discovered && current.modelMetadata === started.modelMetadata) {
+        write(id, { ...current, discovered: ids, modelMetadata: snapshot })
+      }
       return { models: ids, metadata: snapshot.rows }
     },
   }

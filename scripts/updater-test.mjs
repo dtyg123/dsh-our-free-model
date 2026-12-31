@@ -258,8 +258,8 @@ check('fileUrlOf joins base and encodes segments', () => {
 // ── the fake repository ──────────────────────────────────────────────────────
 const OLD = '1.0.0'
 const NEW = '1.1.0'
-const oldFiles = { 'index.js': "export const v = '1.0.0'\n", 'package.json': JSON.stringify({ name: 'fake', version: OLD }), 'client.js': '// old client\n' }
-const newFiles = { 'index.js': "export const v = '1.1.0'\n", 'package.json': JSON.stringify({ name: 'fake', version: NEW }), 'client.js': '// new client\n', 'src/new-deep.js': 'export const deep = true\n' }
+const oldFiles = { 'index.js': "export const v = '1.0.0'\n", 'package.json': JSON.stringify({ name: 'fake', version: OLD, files: ['index.js', 'client.js', 'package.json', 'packages/local-hub'] }), 'client.js': '// old client\n' }
+const newFiles = { 'index.js': "export const v = '1.1.0'\n", 'package.json': JSON.stringify({ name: 'fake', version: NEW, files: ['index.js', 'client.js', 'package.json', 'src/new-deep.js', 'packages/local-hub'] }), 'client.js': '// new client\n', 'src/new-deep.js': 'export const deep = true\n' }
 
 function serveFrom(files) {
   // Keys are repo-root-relative ("index.js"); the manifest resolves
@@ -1526,6 +1526,9 @@ await checkAsync('apply() upgrades the package in place and records history', as
 await checkAsync('apply() drops files the new release removed', async () => {
   const pkg = makePackage(OLD)
   fs.writeFileSync(path.join(pkg, 'obsolete.js'), 'gone soon\n')
+  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({
+    name: 'fake', version: OLD, files: ['index.js', 'client.js', 'package.json', 'obsolete.js'],
+  }))
   fs.writeFileSync(path.join(pkg, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n')
   // A development install *is* the git working tree, so the repository's own
   // scaffolding sits beside the shipped files: it is not part of any release,
@@ -1566,11 +1569,16 @@ for (const rollback of [false, true]) {
   await checkAsync(`linked development installs never traverse, back up or delete desktop caches (rollback=${rollback})`, async () => {
     const pkg = makePackage(OLD)
     const data = makeDataDir()
-    const cache = path.join(pkg, 'packages')
+    // `packages/standalone/service.mjs` is a shipped runtime file, so the
+    // updater may enumerate `packages/standalone/`. The Rust build tree under
+    // `packages/desktop/src-tauri/target` is the separate product that must
+    // never be traversed, backed up or deleted.
+    const cache = path.join(pkg, 'packages', 'desktop', 'src-tauri', 'target')
     const sentinels = {
       'packages/desktop/src-tauri/target/debug/build/example/build_script_build.pdb': 'rust-cache-must-stay-on-original-drive',
       'packages/desktop/src-tauri/target/release/ofm-desktop.exe': 'desktop-program',
-      'packages/standalone/service.mjs': 'independent-product-source',
+      'client/src/local-dev.js': 'development-client-source',
+      'contracts/local-dev.json': '{}',
     }
     const originalReadDir = fs.readdirSync
     try {
@@ -1579,8 +1587,10 @@ for (const rollback of [false, true]) {
         fs.mkdirSync(path.dirname(file), { recursive: true })
         fs.writeFileSync(file, value)
       }
+      const desktopDir = path.join(pkg, 'packages', 'desktop')
       fs.readdirSync = (directory, ...args) => {
-        if (path.resolve(String(directory)) === cache || path.resolve(String(directory)).startsWith(cache + path.sep)) {
+        if (path.resolve(String(directory)) === cache || path.resolve(String(directory)).startsWith(cache + path.sep)
+          || path.resolve(String(directory)) === desktopDir) {
           throw new Error('the updater must not even enumerate separate products or Rust cache')
         }
         return originalReadDir(directory, ...args)
@@ -1597,7 +1607,7 @@ for (const rollback of [false, true]) {
         await updater.apply({})
         assert.equal(updater.currentVersion(), NEW)
       }
-      assert.equal(fs.existsSync(path.join(updater.backupDir, 'packages')), false)
+      assert.equal(fs.existsSync(path.join(updater.backupDir, 'packages', 'desktop')), false)
       for (const [rel, value] of Object.entries(sentinels)) {
         assert.equal(fs.readFileSync(path.join(pkg, ...rel.split('/')), 'utf8'), value)
       }
@@ -1992,7 +2002,7 @@ await checkAsync('rollback from a failed 1.x to 2.x swap removes newly added cha
     fs.mkdirSync(path.join(pkg, 'vendor/channel-pack'), { recursive: true })
     fs.writeFileSync(path.join(pkg, 'vendor/channel-pack/pack.js'), 'new pack')
     fs.writeFileSync(path.join(pkg, 'vendor/channel-pack/qoder-auth-wasm.wasm'), Buffer.from([0, 1, 2]))
-    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ version: '2.0.0' }))
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ version: '2.0.0', files: ['index.js', 'client.js', 'package.json'] }))
     restoreBackup(backup, pkg)
     assert.equal(updaterVersion(pkg), OLD)
     assert.equal(fs.existsSync(path.join(pkg, 'vendor/channel-pack/pack.js')), false)
@@ -3337,12 +3347,12 @@ await checkAsync('native bundle and plugin-sdk runtime assets are backed up, res
     'packages/standalone/embeddings-forward.mjs': Buffer.from('export const embeddings = "old";\n'),
     'packages/standalone/client-terminal.mjs': Buffer.from('export const terminal = "old";\n'),
     'packages/standalone/open-external.mjs': Buffer.from('export const external = "old";\n'),
+    'packages/standalone/service.mjs': Buffer.from('export const service = "old";\n'),
   }
   const scaffolding = {
     'vendor/ofm-native/bundles/dev/bundle.json': 'expanded dev bundle\n',
     'packages/plugin-sdk/src/vectors.mjs': 'test vectors\n',
     'packages/plugin-sdk/tests/contracts.test.mjs': 'sdk test\n',
-    'packages/standalone/service.mjs': 'standalone source\n',
     'packages/desktop/dev.txt': 'desktop source',
     'packages/plugin-sdk/scripts/local.mjs': 'sdk build script',
     'packages/local-hub/.git/config': 'git admin data',
